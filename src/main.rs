@@ -52,15 +52,15 @@ fn cli(args: &[&str]) -> Result<String,String> {
 }
 fn ip_from_node(s: &str) -> Option<String> {
     if let Ok(v)=serde_json::from_str::<serde_json::Value>(s) {
-        for key in ["virtual_ipv4","virtual_ip","ipv4","Virtual IP","Virtual IPv4"] {
+        for key in ["virtual_ipv4","virtual_ip","ipv4","ipv4_addr","Virtual IP","Virtual IPv4"] {
             if let Some(ip)=v.get(key).and_then(|v|v.as_str()).and_then(|s|s.split('/').next()).and_then(|s|s.parse::<Ipv4Addr>().ok()).filter(|ip|!ip.is_unspecified()) {return Some(ip.to_string());}
         }
     }
     for line in s.lines() {
-        if line.to_ascii_lowercase().contains("virtual ip") {
+        if line.to_ascii_lowercase().contains("virtual ip") || line.to_ascii_lowercase().contains("ipv4") {
             for word in line.split(|c: char| c.is_whitespace() || c == '│' || c == '|') {
                 let ip = word.split('/').next().unwrap_or("");
-                if ip.parse::<std::net::Ipv4Addr>().is_ok() {return Some(ip.to_string());}
+                if ip.parse::<Ipv4Addr>().is_ok_and(|a|!a.is_unspecified()) {return Some(ip.to_string());}
             }
         }
     }
@@ -106,7 +106,7 @@ struct Snapshot { ip: Option<String>, peers: Vec<Peer>, ok: bool }
 enum Mode{Speed,#[default] Latency,Stable}
 impl Mode {
     fn title(self)->&'static str{match self{Self::Speed=>"Максимальная скорость",Self::Latency=>"Минимальная задержка",Self::Stable=>"Стабильный"}}
-    fn detail(self)->&'static str{match self{Self::Speed=>"Кратчайший маршрут, без сжатия",Self::Latency=>"Маршрут с минимальной задержкой",Self::Stable=>"Консервативный MTU 1280, TCP для начального узла"}}
+    fn detail(self)->&'static str{match self{Self::Speed=>"Кратчайший маршрут, без сжатия",Self::Latency=>"Маршрут с минимальной задержкой",Self::Stable=>"Консервативный MTU 1280"}}
 }
 fn restart_delay(n:u8)->Duration{Duration::from_secs(match n{0=>2,1=>5,_=>10})}
 mod speed;
@@ -251,7 +251,7 @@ impl eframe::App for App {
             for event in ctx.input(|i|i.events.clone()){
                 if let egui::Event::Screenshot{image,..}=event{
                     let bytes:Vec<u8>=image.pixels.iter().flat_map(|p|p.to_array()).collect();
-                    let _=image::save_buffer(path,&bytes,image.size[0] as u32,image.size[1] as u32,image::ColorType::Rgba8);
+                    let _=image::save_buffer(&path,&bytes,image.size[0] as u32,image.size[1] as u32,image::ColorType::Rgba8);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -263,7 +263,7 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.3.0 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.3.1 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
