@@ -1,0 +1,46 @@
+name: Windows preview
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package verified upstream engine
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip'
+          Invoke-WebRequest $url -OutFile engine.zip
+          $expected = '27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84'
+          if ((Get-FileHash engine.zip -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'EasyTier checksum mismatch' }
+          Expand-Archive engine.zip -DestinationPath unpack
+          $core = Get-ChildItem unpack -Recurse -Filter easytier-core.exe | Select-Object -First 1
+          if (-not $core) { throw 'Core missing' }
+          New-Item -ItemType Directory -Force dist/engine | Out-Null
+          Copy-Item (Join-Path $core.Directory.FullName '*') dist/engine -Recurse
+          if (!(Test-Path dist/engine/easytier-cli.exe)) { throw 'CLI missing' }
+          & dist/engine/easytier-core.exe --help | Out-File core-help.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Core failed to start' }
+          & dist/engine/easytier-cli.exe --help | Out-File cli-help.txt
+          if ($LASTEXITCODE -ne 0) { throw 'CLI failed to start' }
+          Copy-Item target/release/black-pearl.exe, Start.cmd, README.md dist/
+          Invoke-WebRequest 'https://raw.githubusercontent.com/EasyTier/EasyTier/v2.6.4/LICENSE' -OutFile dist/engine/UPSTREAM-LICENSE.txt
+          Compress-Archive -Path dist/* -DestinationPath Black-Pearl-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Black-Pearl-Windows-x64
+          path: Black-Pearl-Windows-x64.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.1.0 alpha.${{ github.run_number }}
+          prerelease: true
+          files: Black-Pearl-Windows-x64.zip
+          body: Windows x64 development preview. Build and unit tests only; real multi-PC Minecraft tests are required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
