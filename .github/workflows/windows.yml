@@ -12,26 +12,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo test
       - run: cargo build --release
-      - name: Capture actual UI with example data
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force screenshots | Out-Null
-          foreach ($state in @('offline','online')) {
-            $env:BP_SCREEN_STATE = $state
-            $env:BP_SCREENSHOT = Join-Path (Resolve-Path screenshots).Path "$state.png"
-            $process = Start-Process (Resolve-Path target/release/black-pearl.exe).Path -PassThru
-            if (!$process.WaitForExit(20000)) { Stop-Process -Id $process.Id -Force }
-            if (!(Test-Path $env:BP_SCREENSHOT)) { throw "Screenshot unavailable: $state" }
-          }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Black-Pearl-screenshots
-          path: screenshots/*.png
-          if-no-files-found: warn
       - name: Package verified upstream engine
         shell: pwsh
         run: |
@@ -51,27 +35,42 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CLI failed to start' }
           Get-Content cli-help.txt
           Get-Content core-help.txt | Select-String 'latency-first|compression|mtu|rpc-portal|no-tun'
-          # Two local nodes, no virtual adapter or external bootstrap.
+          # Two local nodes over the runner NIC, no TUN or public bootstrap.
           $dir = (Resolve-Path dist/engine).Path
           $exe = Join-Path $dir 'easytier-core.exe'
           $cli = Join-Path $dir 'easytier-cli.exe'
           $env:ET_NETWORK_NAME = 'bp-ci-' + [guid]::NewGuid().ToString('N')
           $env:ET_NETWORK_SECRET = [guid]::NewGuid().ToString('N')
+          # Test through the real private runner interface, not loopback.
+          $nic = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4Address } | Select-Object -First 1
+          if (!$nic) { throw 'No active IPv4 interface for integration test' }
+          $hostIp = @($nic.IPv4Address)[0].IPAddress
+          if ($hostIp -notmatch '^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])') { throw 'Expected private runner IPv4' }
+          $endpoint = "tcp://${hostIp}:21992"
           $a = $null; $b = $null
           try {
-            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--ipv4','10.231.97.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners','tcp://127.0.0.1:21992','--latency-first','--default-protocol','udp','--console-log-level','error') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
+            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.231.97.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners',$endpoint,'--latency-first','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
             Start-Sleep -Seconds 2
-            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--ipv4','10.231.97.2/24','--hostname','ci-b','--rpc-portal','127.0.0.1:15993','--instance-name','ci-b','--no-listener','--peers','tcp://127.0.0.1:21992','--latency-first','--default-protocol','udp','--console-log-level','error') -PassThru -RedirectStandardOutput ci-b.out -RedirectStandardError ci-b.err
+            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.231.97.2/24','--hostname','ci-b','--rpc-portal','127.0.0.1:15993','--instance-name','ci-b','--no-listener','--peers',$endpoint,'--mtu','1280','--compression','none','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-b.out -RedirectStandardError ci-b.err
             $ok = $false
-            for ($i=0; $i -lt 15; $i++) {
+            for ($i=0; $i -lt 30; $i++) {
               Start-Sleep -Seconds 2
-              if ($a.HasExited -or $b.HasExited) { throw 'Core exited in smoke test' }
+              if ($a.HasExited -or $b.HasExited) { Get-Content ci-a.err,ci-b.err,ci-a.out,ci-b.out; throw 'Core exited in smoke test' }
               $node = (& $cli -p 127.0.0.1:15992 -o json node 2>&1 | Out-String)
               $peer = (& $cli -p 127.0.0.1:15992 -o json peer 2>&1 | Out-String)
               $back = (& $cli -p 127.0.0.1:15993 -o json peer 2>&1 | Out-String)
-              if ($peer -match '10[.]231[.]97[.]2' -and $back -match '10[.]231[.]97[.]1' -and ($node -match '10[.]231[.]97[.]1' -or $peer -match '10[.]231[.]97[.]1')) { $ok = $true; break }
+              try {
+                $pa = @($peer | ConvertFrom-Json -ErrorAction Stop)
+                $pb = @($back | ConvertFrom-Json -ErrorAction Stop)
+                $na = $node | ConvertFrom-Json -ErrorAction Stop
+                if ($na.ipv4_addr -eq '10.231.97.1/24' -and
+                    ($pa | Where-Object { $_.ipv4 -eq '10.231.97.2' -and $_.cost -ne 'Local' }) -and
+                    ($pb | Where-Object { $_.ipv4 -eq '10.231.97.1' -and $_.cost -ne 'Local' })) {
+                  $ok = $true; Write-Host 'Both nodes discovered each other'; break
+                }
+              } catch { Write-Host 'Waiting for valid peer JSON' }
             }
-            if (!$ok) { Write-Host $node; Write-Host $peer; Write-Host $back; Get-Content ci-a.err,ci-b.err,ci-a.out,ci-b.out; throw 'Two-node discovery failed' }
+            if (!$ok) { Write-Host $peer; Write-Host $back; Get-Content ci-a.err,ci-b.err,ci-a.out,ci-b.out; throw 'Two-node discovery failed' }
           } finally {
             if ($a -and !$a.HasExited) { Stop-Process -Id $a.Id -Force }
             if ($b -and !$b.HasExited) { Stop-Process -Id $b.Id -Force }
@@ -86,8 +85,39 @@ jobs:
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.1-alpha.${{ github.run_number }}
-          name: Black Pearl 0.3.1 alpha.${{ github.run_number }}
+          tag_name: v0.3.2-alpha.${{ github.run_number }}
+          name: Black Pearl 0.3.2 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
           body: Windows x64 development preview. Build, unit tests and local control-plane smoke test; real multi-PC VPN tests required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
+  screenshots:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Install virtual desktop and OpenGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libgl1 libegl1 libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+      - run: cargo build --release
+      - name: Capture actual app UI
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WINIT_UNIX_BACKEND: x11
+        run: |
+          mkdir -p screenshots
+          for state in offline online; do
+            BP_SCREEN_STATE="$state" BP_SCREENSHOT="$PWD/screenshots/$state.png" timeout 35s xvfb-run -a -s '-screen 0 1280x1400x24' target/release/black-pearl
+            test -s "screenshots/$state.png"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Black-Pearl-screenshots
+          path: screenshots/*.png
+          if-no-files-found: warn
