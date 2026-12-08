@@ -34,7 +34,7 @@ fn parse_invite(s: &str) -> Option<(String, String)> {
 fn cli(args: &[&str]) -> Result<String,String> {
     let mut c = Command::new(engine("easytier-cli"));
     hidden(&mut c);
-    let mut child=c.args(["-r",RPC]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let mut child=c.args(["-p",RPC,"-o","json"]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
     let stdout=child.stdout.take().ok_or("Нет stdout")?;
     let reader=std::thread::spawn(move||{let mut b=Vec::new();stdout.take(2*1024*1024).read_to_end(&mut b).map(|_|b)});
     let started=Instant::now();
@@ -51,6 +51,11 @@ fn cli(args: &[&str]) -> Result<String,String> {
     }
 }
 fn ip_from_node(s: &str) -> Option<String> {
+    if let Ok(v)=serde_json::from_str::<serde_json::Value>(s) {
+        for key in ["virtual_ipv4","virtual_ip","ipv4","Virtual IP","Virtual IPv4"] {
+            if let Some(ip)=v.get(key).and_then(|v|v.as_str()).and_then(|s|s.split('/').next()).and_then(|s|s.parse::<Ipv4Addr>().ok()).filter(|ip|!ip.is_unspecified()) {return Some(ip.to_string());}
+        }
+    }
     for line in s.lines() {
         if line.to_ascii_lowercase().contains("virtual ip") {
             for word in line.split(|c: char| c.is_whitespace() || c == '│' || c == '|') {
@@ -64,13 +69,28 @@ fn ip_from_node(s: &str) -> Option<String> {
 #[derive(Default)]
 struct Peer { ip: String, name: String, route: String, ping: String, loss:String, transport:String }
 fn route_label(cost:&str)->String{
-    match cost.parse::<u32>() {Ok(1)=>"Прямой".into(),Ok(n) if n>1=>format!("Через узел ({n})"),_=>"Неизвестно".into()}
+    match cost.to_ascii_lowercase().as_str() {"p2p"|"1"=>"Прямой".into(),"relay"=>"Через узел".into(),"local"=>"Локальный".into(),_=>match cost.parse::<u32>(){Ok(n) if n>1=>format!("Через узел ({n})"),_=>"Неизвестно".into()}}
 }
 fn tcp_probe(ip:Ipv4Addr,port:u16)->Result<u128,String>{
     if port==0{return Err("Некорректный порт".into());}
     let start=Instant::now();
     TcpStream::connect_timeout(&SocketAddr::from((ip,port)),Duration::from_secs(3)).map(|_|start.elapsed().as_millis()).map_err(|e|e.to_string())
 }
+fn json_peers(s:&str)->Result<(Option<String>,Vec<Peer>),String>{
+    let value:serde_json::Value=serde_json::from_str(s).map_err(|e|e.to_string())?;
+    let rows=value.as_array().or_else(||value.get("peers").and_then(|v|v.as_array())).ok_or("Неизвестный формат списка участников")?;
+    let mut own=None;let mut peers=Vec::new();
+    for row in rows {
+        let field=|key:&str|row.get(key).map(|v|match v {serde_json::Value::String(s)=>s.clone(),serde_json::Value::Number(n)=>n.to_string(),_=>"—".into()}).unwrap_or("—".into());
+        let addr=field("ipv4");
+        let Some(ip)=addr.split('/').next().and_then(|s|s.parse::<Ipv4Addr>().ok()).filter(|a|!a.is_unspecified()) else{continue};
+        let cost=field("cost");
+        if cost.eq_ignore_ascii_case("local"){own=Some(ip.to_string());continue;}
+        peers.push(Peer{ip:ip.to_string(),name:field("hostname"),route:route_label(&cost),ping:field("lat_ms"),loss:field("loss_rate"),transport:field("tunnel_proto")});
+    }
+    Ok((own,peers))
+}
+#[cfg(test)]
 fn peers_from_table(s: &str) -> Vec<Peer> {
     s.lines().filter_map(|line| {
         let fields: Vec<_> = line.trim().trim_matches(|c| c == '│' || c == '|').split(|c| c == '│' || c == '|').map(str::trim).collect();
@@ -82,9 +102,17 @@ fn peers_from_table(s: &str) -> Vec<Peer> {
     }).collect()
 }
 struct Snapshot { ip: Option<String>, peers: Vec<Peer>, ok: bool }
+#[derive(Clone,Copy,PartialEq,Eq,Default)]
+enum Mode{Speed,#[default] Latency,Stable}
+impl Mode {
+    fn title(self)->&'static str{match self{Self::Speed=>"Максимальная скорость",Self::Latency=>"Минимальная задержка",Self::Stable=>"Стабильный"}}
+    fn detail(self)->&'static str{match self{Self::Speed=>"Кратчайший маршрут, без сжатия",Self::Latency=>"Маршрут с минимальной задержкой",Self::Stable=>"Консервативный MTU 1280, TCP для начального узла"}}
+}
+fn restart_delay(n:u8)->Duration{Duration::from_secs(match n{0=>2,1=>5,_=>10})}
+mod speed;
 struct App {
     room: String, secret: String, input: String, nick: String, bootstrap: String,
-    latency_first:bool, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
+    mode:Mode, autorecover:bool, retry_at:Option<Instant>, retries:u8, speed_rx:Option<mpsc::Receiver<String>>, speed_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, speed_result:String, preview:Option<String>, preview_frame:u8, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
     public: bool, broadcast: bool, child: Option<Child>, rx: Option<mpsc::Receiver<Snapshot>>,
     last: Instant, ip: Option<String>, peers: Vec<Peer>, status: String, online: bool, show_key: bool,
 }
@@ -92,15 +120,34 @@ impl Default for App {
     fn default() -> Self {
         Self {room: String::new(),secret:String::new(),input:String::new(),
             nick:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"Player".into()),
-            latency_first:true,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
+            mode:Mode::Latency,autorecover:true,retry_at:None,retries:0,speed_rx:None,speed_cancel:None,speed_result:String::new(),preview:None,preview_frame:0,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
             bootstrap:String::new(),public:true,broadcast:false,child:None,rx:None,last:Instant::now(),
             ip:None,peers:vec![],status:"Создайте сеть или примите приглашение".into(),online:false,show_key:false}
     }
 }
 impl App {
     fn stop(&mut self) {
+        self.retry_at=None;self.cancel_speed();
         if let Some(mut c)=self.child.take() {let _=c.kill();let _=c.wait();}
         self.rx=None; self.ip=None; self.peers.clear();self.online=false;self.started=None;self.last_good=None;self.probe_rx=None;self.probe_ip.clear();self.probe_result.clear();
+    }
+    fn cancel_speed(&mut self){
+        if let Some(c)=self.speed_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
+        self.speed_rx=None;
+    }
+    fn speed(&mut self, receive:bool){
+        if !self.online || self.speed_rx.is_some(){return;}
+        let Some(local)=self.ip.as_deref().and_then(|s|s.parse::<Ipv4Addr>().ok()) else{return;};
+        let Ok(peer)=self.probe_ip.parse::<Ipv4Addr>() else{self.speed_result="Выберите участника в списке".into();return;};
+        if peer==local || !self.peers.iter().any(|p|p.ip==self.probe_ip){return;}
+        let (tx,rx)=mpsc::channel();
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.speed_cancel=Some(cancel.clone());self.speed_rx=Some(rx);
+        self.speed_result=if receive{"Ожидание теста от выбранного участника (20 с)"}else{"Измерение исходящей скорости (8 МиБ)…"}.into();
+        std::thread::spawn(move||{
+            let result=if receive{speed::receive(local,peer,&cancel)}else{speed::send(local,peer,&cancel)};
+            let _=tx.send(result.unwrap_or_else(|e|format!("Тест не завершён: {e}")));
+        });
     }
     fn start(&mut self) {
         if !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty() {
@@ -121,7 +168,11 @@ impl App {
             .env("ET_NETWORK_NAME",&self.room).env("ET_NETWORK_SECRET",&self.secret)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if !peer.is_empty(){c.args(["--peers",peer]);}
-        if self.latency_first {c.arg("--latency-first");}
+        match self.mode {
+            Mode::Latency=>{c.arg("--latency-first");}
+            Mode::Speed=>{c.args(["--compression","none"]);}
+            Mode::Stable=>{c.args(["--mtu","1280"]);}
+        }
         if self.broadcast && cfg!(windows){c.arg("--enable-udp-broadcast-relay");}
         match c.spawn() {
             Ok(child)=>{self.child=Some(child);self.started=Some(Instant::now());self.status="Запуск виртуальной сети…".into();self.last=Instant::now()-Duration::from_secs(10);}
@@ -138,6 +189,18 @@ impl App {
         std::thread::spawn(move||{let result=match tcp_probe(ip,port){Ok(ms)=>format!("{ip}:{port} · TCP доступен ({ms} мс)"),Err(e)=>format!("{ip}:{port} · TCP недоступен: {e}")};let _=tx.send(result);});
     }
     fn tick(&mut self) {
+        if self.preview.is_some(){return;}
+        if let Some(rx)=&self.speed_rx{
+            match rx.try_recv(){
+                Ok(s)=>{self.speed_result=s;self.speed_rx=None;self.speed_cancel=None;}
+                Err(mpsc::TryRecvError::Disconnected)=>{self.speed_rx=None;self.speed_cancel=None;self.speed_result="Тест прерван".into();}
+                _=>{}
+            }
+        }
+        if self.retry_at.is_some_and(|t|Instant::now()>=t){
+            self.retry_at=None;self.start();
+            if self.child.is_none(){self.status.push_str(" · автоматическое восстановление остановлено");}
+        }
         if let Some(rx)=&self.probe_rx{
             match rx.try_recv(){
                 Ok(s)=>{self.probe_result=s;self.probe_rx=None;}
@@ -147,7 +210,7 @@ impl App {
         }
         if let Some(c)=self.child.as_mut() {
             match c.try_wait() {
-                Ok(Some(s))=>{self.stop();self.status=format!("Ядро завершилось ({s}). Запустите от администратора.");return;}
+                Ok(Some(s))=>{self.stop();if self.autorecover && self.retries<3 {let delay=restart_delay(self.retries);self.retries+=1;self.retry_at=Some(Instant::now()+delay);self.status=format!("Ядро завершилось ({s}) · повтор {}/3 через {} с",self.retries,delay.as_secs());}else{self.status=format!("Ядро завершилось ({s}). Проверьте права и настройки.");}return;}
                 Err(e)=>{self.stop();self.status=format!("Ошибка ядра: {e}");return;}
                 _=>{}
             }
@@ -155,7 +218,7 @@ impl App {
         if let Some(rx)=&self.rx {
             match rx.try_recv(){
                 Ok(s)=>{self.rx=None;self.online=s.ok && s.ip.is_some();self.ip=s.ip;self.peers=s.peers;
-                    if self.online {self.last_good=Some(Instant::now());}
+                    if self.online {self.last_good=Some(Instant::now());if self.started.is_some_and(|t|t.elapsed()>Duration::from_secs(60)){self.retries=0;}}
                     self.status=if self.online {
                         if self.peers.iter().any(|p|Some(p.ip.as_str())!=self.ip.as_deref()){"Виртуальная сеть активна"}else{"Сеть создана · ожидаем участников"}
                     } else if self.started.is_some_and(|t|t.elapsed()>Duration::from_secs(25)) {"Нет ответа сети. Проверьте права, адаптер и узлы; можно переподключиться."}
@@ -167,8 +230,9 @@ impl App {
         if self.child.is_some() && self.rx.is_none() && self.last.elapsed()>=Duration::from_secs(3) {
             self.last=Instant::now();let (tx,rx)=mpsc::channel();self.rx=Some(rx);
             std::thread::spawn(move || {
-                let node=cli(&["node"]);let peers=cli(&["peer"]);
-                let _=tx.send(Snapshot{ip:node.as_ref().ok().and_then(|s|ip_from_node(s)),peers:peers.as_ref().map(|s|peers_from_table(s)).unwrap_or_default(),ok:node.is_ok() && peers.is_ok()});
+                let peers=cli(&["peer"]).and_then(|s|json_peers(&s));
+                let snap=match peers{Ok((own,peers))=>{let ip=own.or_else(||cli(&["node"]).ok().and_then(|s|ip_from_node(&s)));Snapshot{ip,peers,ok:true}},Err(_)=>Snapshot{ip:None,peers:vec![],ok:false}};
+                let _=tx.send(snap);
             });
         }
     }
@@ -182,13 +246,26 @@ fn card(ui:&mut egui::Ui, f:impl FnOnce(&mut egui::Ui)) {
 }
 impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
-        self.tick();ctx.request_repaint_after(Duration::from_millis(500));
+        self.tick();ctx.request_repaint_after(Duration::from_millis(if self.child.is_some() || self.retry_at.is_some(){500}else{1000}));
+        if let Some(path)=self.preview.clone(){
+            for event in ctx.input(|i|i.events.clone()){
+                if let egui::Event::Screenshot{image,..}=event{
+                    let bytes:Vec<u8>=image.pixels.iter().flat_map(|p|p.to_array()).collect();
+                    let _=image::save_buffer(path,&bytes,image.size[0] as u32,image.size[1] as u32,image::ColorType::Rgba8);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            self.preview_frame=self.preview_frame.saturating_add(1);
+            if self.preview_frame==3{ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));}
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.2.0 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.3.0 alpha").weak().size(11.));});
             });
+            if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
             egui::ScrollArea::vertical().show(ui,|ui|{
                 card(ui,|ui|{
@@ -204,19 +281,30 @@ impl eframe::App for App {
                         if let Some(ip)=&self.ip {if ui.small_button("Копировать").clicked(){ctx.copy_text(ip.clone());}}
                     });
                     ui.add_space(8.);
-                    if self.child.is_some(){
+                    if self.child.is_some() || self.retry_at.is_some() || self.preview.is_some() && self.online{
                         ui.horizontal(|ui|{
-                            if ui.button("Отключиться").clicked(){self.stop();self.status="Отключено".into();}
-                            if ui.button("Переподключиться").clicked(){self.stop();self.start();}
+                            if ui.button("Отключиться").clicked(){self.stop();self.retries=0;self.status="Отключено".into();}
+                            if ui.button("Переподключиться").clicked(){self.stop();self.retries=0;self.start();}
                         });
                         if let Some(t)=self.last_good {ui.label(RichText::new(format!("Последний ответ ядра: {} с назад",t.elapsed().as_secs())).weak());}
                     }
-                    else if button(ui,"Подключиться").clicked(){self.start();}
+                    else if button(ui,"Подключиться").clicked(){self.retries=0;self.start();}
+                });
+                ui.add_space(12.);
+                card(ui,|ui|{
+                    ui.heading("Производительность");
+                    ui.add_enabled_ui(self.child.is_none() && self.retry_at.is_none(),|ui|{
+                        egui::ComboBox::from_id_salt("performance").selected_text(self.mode.title()).show_ui(ui,|ui|{
+                            for mode in [Mode::Speed,Mode::Latency,Mode::Stable]{ui.selectable_value(&mut self.mode,mode,mode.title());}
+                        });
+                        ui.label(RichText::new(self.mode.detail()).weak());
+                        ui.checkbox(&mut self.autorecover,"Восстанавливать подключение автоматически");
+                    });
                 });
                 ui.add_space(12.);
                 card(ui,|ui|{
                     ui.heading("Сеть");
-                    ui.add_enabled_ui(self.child.is_none(),|ui|{
+                    ui.add_enabled_ui(self.child.is_none() && self.retry_at.is_none(),|ui|{
                         ui.label("Имя устройства");ui.add(egui::TextEdit::singleline(&mut self.nick).desired_width(f32::INFINITY));
                         ui.add_space(6.);
                         if button(ui,"Создать новую сеть").clicked(){
@@ -268,6 +356,17 @@ impl eframe::App for App {
                     });
                     if ui.add_enabled(self.online && self.probe_rx.is_none() && !self.probe_ip.is_empty(),egui::Button::new("Проверить доступность")).clicked(){self.probe();}
                     if !self.probe_result.is_empty(){ui.label(&self.probe_result);}
+                    ui.separator();
+                    ui.heading("Тест скорости");
+                    ui.label("На одном ПК — принять тест, на другом — отправить. Выберите друг друга.");
+                    ui.horizontal_wrapped(|ui|{
+                        let enabled=self.online && self.speed_rx.is_none() && !self.probe_ip.is_empty();
+                        if ui.add_enabled(enabled,egui::Button::new("Принять тест")).clicked(){self.speed(true);}
+                        if ui.add_enabled(enabled,egui::Button::new("Отправить 8 МиБ")).clicked(){self.speed(false);}
+                        if ui.add_enabled(self.speed_rx.is_some(),egui::Button::new("Отмена")).clicked(){self.cancel_speed();self.speed_result="Отменено".into();}
+                    });
+                    if !self.speed_result.is_empty(){ui.label(&self.speed_result);}
+                    ui.label(RichText::new("Тест TCP, только с выбранным участником. Порт 45991; разрешите его только на виртуальном адаптере.").small().weak());
                     ui.label(RichText::new("Недоступный порт не обязательно означает сбой VPN: проверьте сервер и брандмауэр.").small().weak());
                 });
                 ui.add_space(12.);
@@ -276,7 +375,7 @@ impl eframe::App for App {
                         ui.add_enabled_ui(self.child.is_none(),|ui|{
                             ui.checkbox(&mut self.public,"Публичный узел EasyTier (поиск и резервный маршрут)");
                             if !self.public {ui.label("Свой узел (пусто — ожидать входящее соединение)");ui.text_edit_singleline(&mut self.bootstrap);}
-                            ui.checkbox(&mut self.latency_first,"Приоритет минимальной задержки");
+                            ui.label("Режим производительности выбирается на главном экране.");
                             ui.checkbox(&mut self.broadcast,"Пересылать UDP broadcast с физических интерфейсов (Windows, эксперимент)");
                             ui.label(RichText::new("Broadcast включайте только в доверенной локальной сети. Не все протоколы обнаружения поддерживаются.").small().weak());
                         });
@@ -288,9 +387,19 @@ impl eframe::App for App {
     }
 }
 fn main()->eframe::Result<()> {
-    eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([570.,760.]).with_min_inner_size([440.,480.]),..Default::default()},Box::new(|cc|{
+    eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size(if std::env::var_os("BP_SCREENSHOT").is_some(){[640.,1100.]}else{[570.,760.]}).with_min_inner_size([440.,480.]),..Default::default()},Box::new(|cc|{
         let mut visuals=egui::Visuals::dark();visuals.panel_fill=Color32::from_rgb(17,20,26);visuals.selection.bg_fill=Color32::from_rgb(37,111,103);
-        cc.egui_ctx.set_visuals(visuals);Ok(Box::new(App::default()))
+        cc.egui_ctx.set_visuals(visuals);
+        let mut app=App::default();
+        if let Ok(path)=std::env::var("BP_SCREENSHOT"){
+            app.preview=Some(path);app.nick="Pearl-PC".into();app.room="pearl-demo".into();
+            if std::env::var("BP_SCREEN_STATE").as_deref()==Ok("online"){
+                app.online=true;app.ip=Some("10.42.0.1".into());app.status="Виртуальная сеть активна · демонстрация".into();
+                app.peers=vec![Peer{ip:"10.42.0.2".into(),name:"Alex".into(),route:"Прямой".into(),ping:"18".into(),loss:"0.0%".into(),transport:"udp".into()},Peer{ip:"10.42.0.3".into(),name:"Dmitry".into(),route:"Через узел".into(),ping:"43".into(),loss:"0.2%".into(),transport:"tcp".into()}];
+                app.probe_ip="10.42.0.2".into();app.probe_port="8080".into();app.speed_result="Пример: 86.4 Мбит/с · 8 МиБ".into();
+            }
+        }
+        Ok(Box::new(app))
     }))
 }
 #[cfg(test)]
@@ -300,5 +409,7 @@ mod tests{
     #[test] fn peer_parse(){let p=peers_from_table("│ 10.0.0.2 │ Friend │ 1 │ 12.5 │ 0 │ 100 │ 200 │ udp │");assert_eq!(p.len(),1);assert_eq!(p[0].ip,"10.0.0.2");assert_eq!(p[0].route,"Прямой");assert_eq!(p[0].transport,"udp");assert_eq!(p[0].loss,"0");}
     #[test] fn relay_parse(){assert_eq!(route_label("2"),"Через узел (2)");assert_eq!(route_label("-"),"Неизвестно");assert!(peers_from_table("│ 0.0.0.0 │ public │ 1 │ 1 │").is_empty());}
     #[test] fn tcp_probe_local(){let l=TcpListener::bind("127.0.0.1:0").unwrap();assert!(tcp_probe(Ipv4Addr::LOCALHOST,l.local_addr().unwrap().port()).is_ok());assert!(tcp_probe(Ipv4Addr::LOCALHOST,0).is_err());}
+    #[test] fn json_peer_parse(){let (own,peers)=json_peers(r#"[{"ipv4":"10.0.0.1","cost":"Local"},{"ipv4":"10.0.0.2","hostname":"Friend","cost":"p2p","lat_ms":"12.5","loss_rate":"0.0%","tunnel_proto":"udp"},{"ipv4":"","hostname":"public"}]"#).unwrap();assert_eq!(own.as_deref(),Some("10.0.0.1"));assert_eq!(peers.len(),1);assert_eq!(peers[0].route,"Прямой");assert!(json_peers("bad").is_err());}
+    #[test] fn retry_bounds(){assert_eq!(restart_delay(0).as_secs(),2);assert_eq!(restart_delay(2).as_secs(),10);}
     #[test] fn node_parse(){assert_eq!(ip_from_node("│ Virtual IP │ 10.0.0.1/24 │"),Some("10.0.0.1".into()));}
 }
