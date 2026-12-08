@@ -5,8 +5,50 @@ use std::{io::Read, net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream}, path::P
 
 const PUBLIC: &str = "tcp://public.easytier.top:11010";
 const RPC: &str = "127.0.0.1:15991";
-const OWNER_IP: &str = "10.126.126.1/24";
-fn address_args(owner:bool)->Vec<&'static str>{if owner{vec!["--ipv4",OWNER_IP]}else{vec!["--dhcp"]}}
+const OWNER_IP: &str = "10.77.77.7/24";
+const LEGACY_OWNER_IP: &str = "10.126.126.1/24";
+const PIRATE_NAMES:&[(&str,&str)]=&[
+    ("bp-treasure-island","Остров сокровищ"),
+    ("bp-freedom-island","Остров свободы"),
+    ("bp-jacks-tavern","Трактир Джека"),
+    ("bp-rum-hold","Трюм с ромом"),
+    ("bp-pirate-drakkar","Пиратский драккар"),
+    ("bp-skull-bay","Бухта черепов"),
+    ("bp-black-sails","Чёрные паруса"),
+    ("bp-tortuga","Тортуга"),
+    ("bp-dead-mans-chest","Сундук мертвеца"),
+    ("bp-captains-cabin","Каюта капитана"),
+    ("bp-golden-anchor","Золотой якорь"),
+    ("bp-smugglers-cove","Бухта контрабандистов"),
+    ("bp-sea-wolf","Морской волк"),
+    ("bp-ghost-ship","Корабль-призрак"),
+    ("bp-seven-seas","Семь морей"),
+    ("bp-davy-jones-locker","Рундук Дейви Джонса"),
+    ("bp-krakens-lair","Логово кракена"),
+    ("bp-free-corsairs","Вольные корсары"),
+    ("bp-cursed-galleon","Проклятый галеон"),
+    ("bp-rum-barrel","Бочка рома"),
+    ("bp-jolly-roger","Весёлый Роджер"),
+    ("bp-captains-treasure","Сокровища капитана"),
+    ("bp-forgotten-port","Забытый порт"),
+    ("bp-storm-island","Остров штормов"),
+];
+fn pirate_room_parts(room:&str)->Option<(&'static str,&str)>{
+    let (prefix,suffix)=room.rsplit_once('-')?;
+    if suffix.len()!=12 || !suffix.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    PIRATE_NAMES.iter().find(|(slug,_)|*slug==prefix).map(|(_,title)|(*title,suffix))
+}
+fn room_title(room:&str)->String{
+    match pirate_room_parts(room){Some((title,suffix))=>format!("{title} · {}",&suffix[..4].to_ascii_uppercase()),None=>room.to_owned()}
+}
+fn new_room()->String{
+    use rand::Rng;
+    let (slug,_)=PIRATE_NAMES[OsRng.gen_range(0..PIRATE_NAMES.len())];
+    format!("{slug}-{}",&token()[..12])
+}
+fn address_args(owner:bool,room:&str)->Vec<&'static str>{
+    if owner{vec!["--ipv4",if pirate_room_parts(room).is_some(){OWNER_IP}else{LEGACY_OWNER_IP}]}else{vec!["--dhcp"]}
+}
 fn engine(name: &str) -> PathBuf {
     let base = std::env::current_exe().unwrap_or_default();
     base.parent().unwrap_or(std::path::Path::new(".")).join("engine").join(if cfg!(windows) {format!("{name}.exe")} else {name.to_string()})
@@ -182,7 +224,7 @@ impl App {
             ui.horizontal(|ui|{
                 ui.vertical(|ui|{
                     ui.label(RichText::new(&p.name).strong());
-                    ui.label(RichText::new(if self.settings.auto==Some(i){"Автоподключение при запуске"}else{p.room.as_str()}).small().weak());
+                    ui.label(RichText::new(if self.settings.auto==Some(i){"Автоподключение при запуске".to_owned()}else{room_title(&p.room)}).small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.add_enabled(self.idle(),egui::Button::new("Выбрать")).clicked(){choose=Some(i);}
@@ -252,7 +294,7 @@ impl App {
         }
         let mut c=Command::new(&bin);
         hidden(&mut c);
-        c.current_dir(bin.parent().unwrap()).args(address_args(self.owner)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--console-log-level","error"])
+        c.current_dir(bin.parent().unwrap()).args(address_args(self.owner,&self.room)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--console-log-level","error"])
             .env("ET_NETWORK_NAME",&self.room).env("ET_NETWORK_SECRET",&self.secret)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if !peer.is_empty(){c.args(["--peers",peer]);}
@@ -359,7 +401,7 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.1 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.2 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
@@ -375,7 +417,7 @@ impl eframe::App for App {
                 card(ui,|ui|{
                     ui.horizontal(|ui|{
                         ui.label(RichText::new(if self.online {"● В сети"} else {"● Не подключено"}).color(if self.online {Color32::LIGHT_GREEN} else {Color32::GRAY}).size(18.));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(&self.room).weak());});
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(room_title(&self.room)).weak());});
                     });
                     ui.label(&self.status);
                     ui.add_space(8.);
@@ -412,12 +454,12 @@ impl eframe::App for App {
                         ui.label("Имя устройства");ui.add(egui::TextEdit::singleline(&mut self.nick).desired_width(f32::INFINITY));
                         ui.add_space(6.);
                         if button(ui,"Создать новую сеть").clicked(){
-                            self.secret=token();self.room=format!("pearl-{}",&token()[..12]);self.owner=true;self.selected=None;self.profile_name.clear();self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
+                            self.secret=token();self.room=new_room();self.owner=true;self.selected=None;self.profile_name=room_title(&self.room);self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
                         }
                         ui.label("Приглашение от друга");
                         ui.add(egui::TextEdit::singleline(&mut self.input).password(true).hint_text("BP1:…").desired_width(f32::INFINITY));
                         if button(ui,"Принять приглашение").clicked(){
-                            if let Some((r,k))=parse_invite(&self.input){let same=self.room==r && self.secret==k; if !same{self.owner=self.settings.networks.iter().any(|p|p.owner && p.room==r && p.secret==k);self.selected=None;self.profile_name.clear();} self.room=r;self.secret=k;self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
+                            if let Some((r,k))=parse_invite(&self.input){let same=self.room==r && self.secret==k; if !same{self.owner=self.settings.networks.iter().any(|p|p.owner && p.room==r && p.secret==k);self.selected=None;self.profile_name=room_title(&r);} self.room=r;self.secret=k;self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
                             else {self.status="Некорректное приглашение".into();}
                         }
                     });
@@ -541,7 +583,22 @@ fn main()->eframe::Result<()> {
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test] fn owner_address_args(){assert_eq!(address_args(true),vec!["--ipv4","10.126.126.1/24"]);assert_eq!(address_args(false),vec!["--dhcp"]);}
+    #[test] fn owner_address_args(){
+        assert_eq!(address_args(true,"bp-treasure-island-0123456789ab"),vec!["--ipv4","10.77.77.7/24"]);
+        assert_eq!(address_args(true,"pearl-0123456789ab"),vec!["--ipv4","10.126.126.1/24"]);
+        assert_eq!(address_args(false,"bp-treasure-island-0123456789ab"),vec!["--dhcp"]);
+    }
+    #[test] fn pirate_rooms(){
+        for (slug,title) in PIRATE_NAMES{
+            let room=format!("{slug}-0123456789ab");
+            assert!(valid_room(&room));
+            assert_eq!(room_title(&room),format!("{title} · 0123"));
+            let secret=token();
+            assert_eq!(parse_invite(&invite(&room,&secret)),Some((room,secret)));
+        }
+        let room=new_room();assert!(valid_room(&room));assert!(pirate_room_parts(&room).is_some());
+        assert_eq!(room_title("pearl-legacy"),"pearl-legacy");
+    }
     #[test] fn invite_roundtrip(){let s=token();assert_eq!(parse_invite(&invite("pearl-test",&s)),Some(("pearl-test".into(),s)));assert!(parse_invite("BP1:bad room:abc").is_none());}
     #[test] fn peer_parse(){let p=peers_from_table("│ 10.0.0.2 │ Friend │ 1 │ 12.5 │ 0 │ 100 │ 200 │ udp │");assert_eq!(p.len(),1);assert_eq!(p[0].ip,"10.0.0.2");assert_eq!(p[0].route,"Прямой");assert_eq!(p[0].transport,"udp");assert_eq!(p[0].loss,"0");}
     #[test] fn relay_parse(){assert_eq!(route_label("2"),"Через узел (2)");assert_eq!(route_label("-"),"Неизвестно");assert!(peers_from_table("│ 0.0.0.0 │ public │ 1 │ 1 │").is_empty());}

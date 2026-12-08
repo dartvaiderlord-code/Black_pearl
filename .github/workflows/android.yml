@@ -87,8 +87,8 @@ jobs:
           if-no-files-found: error
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.1-android-alpha.${{ github.run_number }}
-          name: Black Pearl Android 0.5.1 alpha.${{ github.run_number }}
+          tag_name: v0.5.2-android-alpha.${{ github.run_number }}
+          name: Black Pearl Android 0.5.2 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Android-arm64.apk
           fail_on_unmatched_files: true

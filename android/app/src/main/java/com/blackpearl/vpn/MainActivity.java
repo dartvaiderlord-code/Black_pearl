@@ -50,7 +50,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(dp(16),dp(18),dp(16),dp(24));scroll.addView(root);setContentView(scroll);
         root.setFocusableInTouchMode(true);root.requestFocus();
-        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.5.1 ANDROID ALPHA",12,ACCENT),2);
+        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.5.2 ANDROID ALPHA",12,ACCENT),2);
         LinearLayout connection=card("");status=text("Не подключено",18,ACCENT);add(connection,status,0);room=text("Сеть не выбрана",13,MUTED);add(connection,room,8);add(connection,text("Ваш виртуальный IPv4",13,MUTED),12);
         ip=text("—",28,TEXT);ip.setTypeface(Typeface.MONOSPACE);ip.setTextIsSelectable(true);add(connection,ip,3);
         connect=button(connection,"Подключиться",true,this::toggle);
@@ -91,7 +91,7 @@ public final class MainActivity extends Activity {
     private void refresh(){
         boolean running=PearlVpnService.active||PearlVpnService.busy;
         status.setText(PearlVpnService.status);ip.setText(PearlVpnService.ip);
-        room.setText(!PearlVpnService.room.isEmpty()?PearlVpnService.room:invite==null?"Сеть не выбрана":invite.room+(invite.owner?" · Создатель":" · Участник"));
+        room.setText(!PearlVpnService.room.isEmpty()?Invitation.title(PearlVpnService.room):invite==null?"Сеть не выбрана":Invitation.title(invite.room)+(invite.owner?" · Создатель":" · Участник"));
         connect.setText(running?"Отключиться":"Подключиться");create.setEnabled(!running);join.setEnabled(!running);code.setEnabled(!running);name.setEnabled(!running);mode.setEnabled(!running);custom.setEnabled(!running);bootstrap.setEnabled(!running);copy.setEnabled(invite!=null);
         try{JSONArray a=new JSONArray(PearlVpnService.peers);StringBuilder out=new StringBuilder();
             for(int j=0;j<a.length();j++){JSONObject p=a.getJSONObject(j);int cost=p.optInt("cost",0);out.append(p.optString("name","Участник")).append("  ·  ").append(p.optString("ip")).append("\n").append(cost==1?"Прямой маршрут":cost>1?"Через узел":"Маршрут неизвестен").append("\n\n");}

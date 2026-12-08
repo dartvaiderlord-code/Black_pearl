@@ -78,7 +78,7 @@ jobs:
           $endpoint = "tcp://${hostIp}:21992"
           $a = $null; $b = $null
           try {
-            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.126.126.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners',$endpoint,'--latency-first','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
+            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.77.77.7/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners',$endpoint,'--latency-first','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
             # Verify the creator receives its static address before any other node starts.
             $soloOk = $false
             for ($i=0; $i -lt 20; $i++) {
@@ -87,7 +87,7 @@ jobs:
               try {
                 $soloNode = (& $cli -p 127.0.0.1:15992 -o json node 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop
                 $soloPeers = @(( & $cli -p 127.0.0.1:15992 -o json peer 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop)
-                if ($soloNode.ipv4_addr -eq '10.126.126.1/24' -and @($soloPeers | Where-Object { $_.cost -ne 'Local' }).Count -eq 0) {
+                if ($soloNode.ipv4_addr -eq '10.77.77.7/24' -and @($soloPeers | Where-Object { $_.cost -ne 'Local' }).Count -eq 0) {
                   $soloOk = $true; Write-Host 'Solo owner received IPv4 with no remote peers'; break
                 }
               } catch { Write-Host 'Waiting for solo owner RPC' }
@@ -105,9 +105,9 @@ jobs:
                 $pa = @($peer | ConvertFrom-Json -ErrorAction Stop)
                 $pb = @($back | ConvertFrom-Json -ErrorAction Stop)
                 $na = $node | ConvertFrom-Json -ErrorAction Stop
-                if ($na.ipv4_addr -eq '10.126.126.1/24' -and
-                    ($pa | Where-Object { $_.ipv4 -eq '10.126.126.2' -and $_.cost -ne 'Local' }) -and
-                    ($pb | Where-Object { $_.ipv4 -eq '10.126.126.1' -and $_.cost -ne 'Local' })) {
+                if ($na.ipv4_addr -eq '10.77.77.7/24' -and
+                    ($pa | Where-Object { $_.ipv4 -eq '10.77.77.1' -and $_.cost -ne 'Local' }) -and
+                    ($pb | Where-Object { $_.ipv4 -eq '10.77.77.7' -and $_.cost -ne 'Local' })) {
                   $ok = $true; Write-Host 'DHCP guest received a distinct IP and both nodes discovered each other'; break
                 }
               } catch { Write-Host 'Waiting for valid peer JSON' }
@@ -127,8 +127,8 @@ jobs:
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.1-alpha.${{ github.run_number }}
-          name: Black Pearl 0.5.1 alpha.${{ github.run_number }}
+          tag_name: v0.5.2-alpha.${{ github.run_number }}
+          name: Black Pearl 0.5.2 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
           fail_on_unmatched_files: true
@@ -149,7 +149,7 @@ jobs:
         if: success() && hashFiles('Black-Pearl-Setup.exe') != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.1-alpha.${{ github.run_number }}
+          tag_name: v0.5.2-alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Setup.exe
           fail_on_unmatched_files: true
