@@ -42,10 +42,38 @@ jobs:
           $env:ET_NETWORK_NAME = 'bp-ci-' + [guid]::NewGuid().ToString('N')
           $env:ET_NETWORK_SECRET = [guid]::NewGuid().ToString('N')
           # Test through the real private runner interface, not loopback.
-          $nic = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4Address } | Select-Object -First 1
-          if (!$nic) { throw 'No active IPv4 interface for integration test' }
-          $hostIp = @($nic.IPv4Address)[0].IPAddress
-          if ($hostIp -notmatch '^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])') { throw 'Expected private runner IPv4' }
+          # Use .NET network interfaces instead of the unreliable NetTCPIP CIM cmdlets in pwsh.
+          $privatePattern = '^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])'
+          $candidates = @(
+            foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+              if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up -or
+                  $nic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+              $props = $nic.GetIPProperties()
+              $hasGateway = @($props.GatewayAddresses | Where-Object {
+                $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+                !$_.Address.Equals([System.Net.IPAddress]::Any)
+              }).Count -gt 0
+              foreach ($addr in $props.UnicastAddresses) {
+                if ($addr.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+                $ip = $addr.Address.ToString()
+                if ($ip -notmatch $privatePattern) { continue }
+                $probe = $null
+                try {
+                  $probe = [System.Net.Sockets.TcpListener]::new($addr.Address, 21992)
+                  $probe.Start()
+                  [pscustomobject]@{ IP = $ip; Gateway = $hasGateway }
+                } catch {
+                  Write-Host "Interface candidate cannot bind test port"
+                } finally {
+                  if ($probe) { $probe.Stop() }
+                }
+              }
+            }
+          )
+          $chosen = $candidates | Sort-Object -Property Gateway -Descending | Select-Object -First 1
+          if (!$chosen) { throw 'No bindable private IPv4 interface for integration test' }
+          $hostIp = $chosen.IP
+          Write-Host "Selected private test interface (default gateway: $($chosen.Gateway))"
           $endpoint = "tcp://${hostIp}:21992"
           $a = $null; $b = $null
           try {
@@ -83,6 +111,15 @@ jobs:
         with:
           name: Black-Pearl-Windows-x64
           path: Black-Pearl-Windows-x64.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.4.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.4.0 alpha.${{ github.run_number }}
+          prerelease: true
+          files: Black-Pearl-Windows-x64.zip
+          fail_on_unmatched_files: true
+          body: Windows x64 development preview. Build, unit tests and local control-plane smoke test; real multi-PC VPN tests required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
+
       - name: Build optional Windows installer
         continue-on-error: true
         shell: pwsh
@@ -94,12 +131,11 @@ jobs:
           }
           & $iscc installer.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-      - uses: softprops/action-gh-release@v2
+      - name: Attach installer to existing release
+        if: success() && hashFiles('Black-Pearl-Setup.exe') != ''
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.4.0-alpha.${{ github.run_number }}
-          name: Black Pearl 0.4.0 alpha.${{ github.run_number }}
           prerelease: true
-          files: |
-            Black-Pearl-Windows-x64.zip
-            Black-Pearl-Setup.exe
-          body: Windows x64 development preview. Build, unit tests and local control-plane smoke test; real multi-PC VPN tests required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
+          files: Black-Pearl-Setup.exe
+          fail_on_unmatched_files: true
