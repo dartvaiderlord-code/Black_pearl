@@ -83,41 +83,23 @@ jobs:
         with:
           name: Black-Pearl-Windows-x64
           path: Black-Pearl-Windows-x64.zip
+      - name: Build optional Windows installer
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.2-alpha.${{ github.run_number }}
-          name: Black Pearl 0.3.2 alpha.${{ github.run_number }}
+          tag_name: v0.4.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.4.0 alpha.${{ github.run_number }}
           prerelease: true
-          files: Black-Pearl-Windows-x64.zip
+          files: |
+            Black-Pearl-Windows-x64.zip
+            Black-Pearl-Setup.exe
           body: Windows x64 development preview. Build, unit tests and local control-plane smoke test; real multi-PC VPN tests required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
-  screenshots:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - name: Install virtual desktop and OpenGL
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libgl1 libegl1 libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
-      - run: cargo build --release
-      - name: Capture actual app UI
-        env:
-          LIBGL_ALWAYS_SOFTWARE: "1"
-          WINIT_UNIX_BACKEND: x11
-        run: |
-          mkdir -p screenshots
-          for state in offline online; do
-            BP_SCREEN_STATE="$state" BP_SCREENSHOT="$PWD/screenshots/$state.png" timeout 35s xvfb-run -a -s '-screen 0 1280x1400x24' target/release/black-pearl
-            test -s "screenshots/$state.png"
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Black-Pearl-screenshots
-          path: screenshots/*.png
-          if-no-files-found: warn

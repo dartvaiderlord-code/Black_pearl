@@ -102,7 +102,7 @@ fn peers_from_table(s: &str) -> Vec<Peer> {
     }).collect()
 }
 struct Snapshot { ip: Option<String>, peers: Vec<Peer>, ok: bool }
-#[derive(Clone,Copy,PartialEq,Eq,Default)]
+#[derive(Clone,Copy,PartialEq,Eq,Default,serde::Serialize,serde::Deserialize)]
 enum Mode{Speed,#[default] Latency,Stable}
 impl Mode {
     fn title(self)->&'static str{match self{Self::Speed=>"Максимальная скорость",Self::Latency=>"Минимальная задержка",Self::Stable=>"Стабильный"}}
@@ -110,7 +110,9 @@ impl Mode {
 }
 fn restart_delay(n:u8)->Duration{Duration::from_secs(match n{0=>2,1=>5,_=>10})}
 mod speed;
+mod profiles;
 struct App {
+    settings:profiles::Settings, profile_name:String, selected:Option<usize>, storage_error:Option<String>, storage_status:String, page:u8,
     room: String, secret: String, input: String, nick: String, bootstrap: String,
     mode:Mode, autorecover:bool, retry_at:Option<Instant>, retries:u8, speed_rx:Option<mpsc::Receiver<String>>, speed_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, speed_result:String, preview:Option<String>, preview_frame:u8, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
     public: bool, broadcast: bool, child: Option<Child>, rx: Option<mpsc::Receiver<Snapshot>>,
@@ -118,7 +120,7 @@ struct App {
 }
 impl Default for App {
     fn default() -> Self {
-        Self {room: String::new(),secret:String::new(),input:String::new(),
+        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,room: String::new(),secret:String::new(),input:String::new(),
             nick:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"Player".into()),
             mode:Mode::Latency,autorecover:true,retry_at:None,retries:0,speed_rx:None,speed_cancel:None,speed_result:String::new(),preview:None,preview_frame:0,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
             bootstrap:String::new(),public:true,broadcast:false,child:None,rx:None,last:Instant::now(),
@@ -126,6 +128,90 @@ impl Default for App {
     }
 }
 impl App {
+    fn idle(&self)->bool{self.child.is_none() && self.retry_at.is_none()}
+    fn persist(&mut self){
+        if self.preview.is_some(){return;}
+        if self.storage_error.is_some(){self.storage_status="Сохранение заблокировано: не удалось прочитать прежние настройки.".into();return;}
+        match profiles::save(&self.settings){
+            Ok(())=>self.storage_status="Сохранено на этом компьютере".into(),
+            Err(e)=>self.storage_status=format!("Не удалось сохранить: {e}"),
+        }
+    }
+    fn choose_profile(&mut self,i:usize){
+        if !self.idle(){return;}
+        if let Some(p)=self.settings.networks.get(i).cloned(){
+            self.room=p.room;self.secret=p.secret;self.nick=p.nick;self.bootstrap=p.bootstrap;
+            self.public=p.public;self.broadcast=p.broadcast;self.mode=p.mode;self.autorecover=p.autorecover;
+            self.profile_name=p.name;self.selected=Some(i);self.input.clear();self.show_key=false;
+            self.status="Сохранённая сеть выбрана".into();
+        }
+    }
+    fn save_profile(&mut self){
+        if !self.idle() || self.storage_error.is_some(){return;}
+        let name=self.profile_name.trim();
+        if name.is_empty() || name.chars().count()>64 || !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty(){
+            self.storage_status="Укажите название, имя устройства и создайте или импортируйте сеть.".into();return;
+        }
+        let profile=profiles::Network{name:name.into(),room:self.room.clone(),secret:self.secret.clone(),nick:self.nick.trim().into(),bootstrap:self.bootstrap.trim().into(),public:self.public,broadcast:self.broadcast,mode:self.mode,autorecover:self.autorecover};
+        if let Some(i)=self.settings.networks.iter().position(|p|p.room==profile.room && p.secret==profile.secret){
+            self.settings.networks[i]=profile;self.selected=Some(i);
+        }else if self.settings.networks.len()<64 {
+            self.settings.networks.push(profile);self.selected=Some(self.settings.networks.len()-1);
+        }else{self.storage_status="Лимит: 64 сохранённые сети".into();return;}
+        self.persist();
+    }
+    fn forget_profile(&mut self,i:usize){
+        if !self.idle() || self.storage_error.is_some() || i>=self.settings.networks.len(){return;}
+        self.settings.networks.remove(i);
+        self.settings.auto=self.settings.auto.and_then(|a|if a==i{None}else if a>i{Some(a-1)}else{Some(a)});
+        if self.selected==Some(i){
+            self.selected=None;self.room.clear();self.secret.clear();self.profile_name.clear();self.show_key=false;
+            self.status="Сеть удалена с этого компьютера".into();
+        }else if self.selected.is_some_and(|a|a>i){self.selected=self.selected.map(|a|a-1);}
+        self.persist();
+    }
+    fn profiles_ui(&mut self,ui:&mut egui::Ui){
+        ui.heading("Сохранённые сети");
+        ui.label(RichText::new("Выберите сеть, чтобы подключиться без нового приглашения.").weak());
+        if let Some(e)=&self.storage_error{ui.label(RichText::new(format!("Хранилище недоступно: {e}")).color(Color32::RED));}
+        let mut choose=None;let mut remove=None;
+        for (i,p) in self.settings.networks.iter().enumerate(){
+            ui.separator();
+            ui.horizontal(|ui|{
+                ui.vertical(|ui|{
+                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(RichText::new(if self.settings.auto==Some(i){"Автоподключение при запуске"}else{p.room.as_str()}).small().weak());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.add_enabled(self.idle(),egui::Button::new("Выбрать")).clicked(){choose=Some(i);}
+                    ui.add_enabled_ui(self.idle() && self.storage_error.is_none(),|ui|{
+                        ui.menu_button("⋯",|ui|{
+                            ui.label("Удалить сохранённое приглашение?");
+                            if ui.button("Удалить").clicked(){remove=Some(i);ui.close_menu();}
+                        });
+                    });
+                });
+            });
+        }
+        if let Some(i)=choose{self.choose_profile(i);self.page=0;}
+        if let Some(i)=remove{self.forget_profile(i);}
+        if self.settings.networks.is_empty(){ui.label("Сохранённых сетей пока нет.");}
+        ui.add_space(8.);
+        let enabled=self.idle() && self.storage_error.is_none() && cfg!(windows);
+        ui.add_enabled_ui(enabled,|ui|{
+            ui.label("Название текущей сети");
+            ui.add(egui::TextEdit::singleline(&mut self.profile_name).hint_text("Например, Друзья").desired_width(f32::INFINITY));
+            if button(ui,"Сохранить текущую сеть").clicked(){self.save_profile();}
+            if let Some(i)=self.selected{
+                let mut auto=self.settings.auto==Some(i);
+                if ui.checkbox(&mut auto,"Подключаться к выбранной сохранённой сети при запуске").changed(){
+                    self.settings.auto=if auto{Some(i)}else{None};self.persist();
+                }
+            }
+        });
+        if !self.storage_status.is_empty(){ui.label(&self.storage_status);}
+        ui.label(RichText::new("Хранение защищено DPAPI Windows. Удаление профиля не исключает других участников из сети.").small().weak());
+    }
     fn stop(&mut self) {
         self.retry_at=None;self.cancel_speed();
         if let Some(mut c)=self.child.take() {let _=c.kill();let _=c.wait();}
@@ -242,7 +328,15 @@ fn button(ui:&mut egui::Ui,label:&str)->egui::Response {
     ui.add_sized([ui.available_width(),40.],egui::Button::new(RichText::new(label).size(16.)))
 }
 fn card(ui:&mut egui::Ui, f:impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(Color32::from_rgb(28,32,40)).corner_radius(12).inner_margin(16).show(ui,f);
+    let fill=if ui.visuals().dark_mode{Color32::from_rgb(28,32,40)}else{Color32::WHITE};
+    egui::Frame::new().fill(fill).corner_radius(12).inner_margin(16).show(ui,f);
+}
+fn apply_theme(ctx:&egui::Context,light:bool){
+    let mut visuals=if light{egui::Visuals::light()}else{egui::Visuals::dark()};
+    visuals.panel_fill=if light{Color32::from_rgb(238,242,245)}else{Color32::from_rgb(17,20,26)};
+    visuals.selection.bg_fill=if light{Color32::from_rgb(178,224,215)}else{Color32::from_rgb(37,111,103)};
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|s|{s.spacing.item_spacing=egui::vec2(8.,8.);s.spacing.button_padding=egui::vec2(12.,7.);s.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(15.));});
 }
 impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame) {
@@ -263,11 +357,19 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.3.2 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.4.0 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
-            egui::ScrollArea::vertical().show(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                for (i,label) in [(0,"Сеть"),(1,"Сохранённые"),(2,"Диагностика"),(3,"Настройки")]{
+                    ui.selectable_value(&mut self.page,i,label);
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt(self.page).show(ui,|ui|{
+                if self.page==1{card(ui,|ui|self.profiles_ui(ui));return;}
+                if self.page==0 {
                 card(ui,|ui|{
                     ui.horizontal(|ui|{
                         ui.label(RichText::new(if self.online {"● В сети"} else {"● Не подключено"}).color(if self.online {Color32::LIGHT_GREEN} else {Color32::GRAY}).size(18.));
@@ -308,18 +410,19 @@ impl eframe::App for App {
                         ui.label("Имя устройства");ui.add(egui::TextEdit::singleline(&mut self.nick).desired_width(f32::INFINITY));
                         ui.add_space(6.);
                         if button(ui,"Создать новую сеть").clicked(){
-                            self.secret=token();self.room=format!("pearl-{}",&token()[..12]);self.status="Сеть создана. Нажмите Подключиться.".into();
+                            self.secret=token();self.room=format!("pearl-{}",&token()[..12]);self.selected=None;self.profile_name.clear();self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
                         }
                         ui.label("Приглашение от друга");
                         ui.add(egui::TextEdit::singleline(&mut self.input).password(true).hint_text("BP1:…").desired_width(f32::INFINITY));
                         if button(ui,"Принять приглашение").clicked(){
-                            if let Some((r,k))=parse_invite(&self.input){self.room=r;self.secret=k;self.input.clear();self.status="Приглашение принято".into();}
+                            if let Some((r,k))=parse_invite(&self.input){self.room=r;self.secret=k;self.selected=None;self.profile_name.clear();self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
                             else {self.status="Некорректное приглашение".into();}
                         }
                     });
                     if valid_secret(&self.secret) {
                         ui.add_space(5.);
                         if button(ui,"Скопировать приглашение").clicked(){ctx.copy_text(invite(&self.room,&self.secret));self.status="Приглашение скопировано. Передайте только друзьям.".into();}
+                        if button(ui,"Сохранённые сети / сохранить эту сеть").clicked(){self.page=1;}
                         ui.checkbox(&mut self.show_key,"Показать приглашение");
                         if self.show_key {ui.label(RichText::new(invite(&self.room,&self.secret)).monospace().small());}
                     }
@@ -339,7 +442,7 @@ impl eframe::App for App {
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                 if ui.small_button("IP").clicked(){ctx.copy_text(p.ip.clone());}
-                                if ui.small_button("TCP").clicked() && self.probe_rx.is_none(){self.probe_ip=p.ip.clone();self.probe_result.clear();}
+                                if ui.small_button("TCP").clicked() && self.probe_rx.is_none(){self.probe_ip=p.ip.clone();self.probe_result.clear();self.page=2;}
                             });
                         });
                     }
@@ -347,8 +450,14 @@ impl eframe::App for App {
                     ui.add_space(4.);ui.label(RichText::new("Используйте виртуальные IP участников в любых TCP/UDP-приложениях.").weak());
                 });
                 ui.add_space(12.);
+                }
+                if self.page==2 {
                 card(ui,|ui|{
                     ui.heading("Диагностика подключения");
+                    ui.label("Выберите участника");
+                    egui::ComboBox::from_id_salt("diagnostic_peer").selected_text(if self.probe_ip.is_empty(){"—"}else{self.probe_ip.as_str()}).show_ui(ui,|ui|{
+                        for p in &self.peers{if Some(p.ip.as_str())!=self.ip.as_deref(){ui.selectable_value(&mut self.probe_ip,p.ip.clone(),format!("{} · {}",p.name,p.ip));}}
+                    });
                     ui.label("Проверить TCP-порт выбранного участника");
                     ui.horizontal(|ui|{
                         ui.label(if self.probe_ip.is_empty(){"Выберите TCP рядом с участником"}else{self.probe_ip.as_str()});
@@ -370,9 +479,27 @@ impl eframe::App for App {
                     ui.label(RichText::new("Недоступный порт не обязательно означает сбой VPN: проверьте сервер и брандмауэр.").small().weak());
                 });
                 ui.add_space(12.);
+                }
+                if self.page==3 {
                 card(ui,|ui|{
-                    ui.collapsing("Сетевые настройки",|ui|{
-                        ui.add_enabled_ui(self.child.is_none(),|ui|{
+                    ui.heading("Оформление");
+                    ui.horizontal(|ui|{
+                        let mut light=self.settings.light;
+                        ui.selectable_value(&mut light,false,"Тёмная");
+                        ui.selectable_value(&mut light,true,"Светлая");
+                        if light!=self.settings.light{self.settings.light=light;apply_theme(ctx,light);self.persist();}
+                    });
+                    ui.add_space(8.);
+                    ui.heading("Работа приложения");
+                    if ui.button("Свернуть в панель задач").clicked(){ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
+                    ui.label(RichText::new("При сворачивании VPN продолжает работать. При закрытии окна VPN отключается.").weak());
+                    if !self.storage_status.is_empty(){ui.label(&self.storage_status);}
+                });
+                ui.add_space(12.);
+                card(ui,|ui|{
+                    ui.heading("Сетевые настройки");
+                    {
+                        ui.add_enabled_ui(self.idle(),|ui|{
                             ui.checkbox(&mut self.public,"Публичный узел EasyTier (поиск и резервный маршрут)");
                             if !self.public {ui.label("Свой узел (пусто — ожидать входящее соединение)");ui.text_edit_singleline(&mut self.bootstrap);}
                             ui.label("Режим производительности выбирается на главном экране.");
@@ -380,16 +507,15 @@ impl eframe::App for App {
                             ui.label(RichText::new("Broadcast включайте только в доверенной локальной сети. Не все протоколы обнаружения поддерживаются.").small().weak());
                         });
                         ui.label(RichText::new("Трафик обычного интернета не перенаправляется. Публичный узел может ретранслировать трафик.").weak());
-                    });
+                    }
                 });
+                }
             });
         });
     }
 }
 fn main()->eframe::Result<()> {
     eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size(if std::env::var_os("BP_SCREENSHOT").is_some(){[640.,1100.]}else{[570.,760.]}).with_min_inner_size([440.,480.]),..Default::default()},Box::new(|cc|{
-        let mut visuals=egui::Visuals::dark();visuals.panel_fill=Color32::from_rgb(17,20,26);visuals.selection.bg_fill=Color32::from_rgb(37,111,103);
-        cc.egui_ctx.set_visuals(visuals);
         let mut app=App::default();
         if let Ok(path)=std::env::var("BP_SCREENSHOT"){
             app.preview=Some(path);app.nick="Pearl-PC".into();app.room="pearl-demo".into();
@@ -399,6 +525,13 @@ fn main()->eframe::Result<()> {
                 app.probe_ip="10.42.0.2".into();app.probe_port="8080".into();app.speed_result="Пример: 86.4 Мбит/с · 8 МиБ".into();
             }
         }
+        if app.preview.is_none() && cfg!(windows){
+            match profiles::load(){
+                Ok(settings)=>{app.settings=settings;if let Some(i)=app.settings.auto{app.choose_profile(i);app.start();}},
+                Err(e)=>app.storage_error=Some(e),
+            }
+        }
+        apply_theme(&cc.egui_ctx,app.settings.light);
         Ok(Box::new(app))
     }))
 }
