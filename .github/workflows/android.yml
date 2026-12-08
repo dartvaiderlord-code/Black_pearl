@@ -1,0 +1,63 @@
+name: Android preview
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android SDK and native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler clang cmake pkg-config
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          cargo install cargo-ndk --locked
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Checkout exact EasyTier version and compile JNI
+        run: |
+          git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git upstream
+          test "$(git -C upstream rev-parse --short=8 HEAD)" = 8428a89d
+          cp android/native/lib.rs upstream/easytier-contrib/easytier-android-jni/src/lib.rs
+          cd upstream
+          cargo ndk -t arm64-v8a -p 26 build --release --locked -p easytier-android-jni
+          cd ..
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
+          cp upstream/target/aarch64-linux-android/release/libeasytier_android_jni.so android/app/src/main/jniLibs/arm64-v8a/
+          cp upstream/LICENSE android/app/src/main/assets/EasyTier-LICENSE.txt
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -Ws android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so | grep -F Java_com_blackpearl_vpn_NativeBridge_start
+      - name: Assemble and verify APK
+        working-directory: android
+        run: |
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../Black-Pearl-Android-arm64.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose ../Black-Pearl-Android-arm64.apk
+          unzip -l ../Black-Pearl-Android-arm64.apk | grep -F lib/arm64-v8a/libeasytier_android_jni.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Black-Pearl-Android-arm64
+          path: Black-Pearl-Android-arm64.apk
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.5.0-android-alpha.${{ github.run_number }}
+          name: Black Pearl Android 0.5.0 alpha.${{ github.run_number }}
+          prerelease: true
+          files: Black-Pearl-Android-arm64.apk
+          fail_on_unmatched_files: true
+          body: ARM64 Android 8+ experimental client, native Java UI and EasyTier Rust v2.6.4 JNI. Debug-signed APK; upgrade may require uninstalling an earlier build. Build and signature checks only, real VPNService and Windows interoperability require device testing.

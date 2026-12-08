@@ -1,0 +1,15 @@
+plugins { id 'com.android.application' version '8.7.3' }
+android {
+    namespace 'com.blackpearl.vpn'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.blackpearl.vpn'
+        minSdk 26
+        targetSdk 34
+        versionCode 500
+        versionName '0.5.0-alpha'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    buildTypes { debug { minifyEnabled false }; release { minifyEnabled false } }
+}
