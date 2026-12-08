@@ -8,14 +8,15 @@ permissions:
   contents: write
 jobs:
   android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
@@ -26,16 +27,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler clang cmake pkg-config
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
-          cargo install cargo-ndk --locked
+          command -v sdkmanager
+          sdkmanager --version
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-      - name: Checkout exact EasyTier version and compile JNI
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+          cargo ndk --version
+      - name: Check Java interface and manifest
+        working-directory: android
+        run: gradle --no-daemon :app:compileDebugJavaWithJavac
+      - name: Checkout exact EasyTier version
         run: |
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git upstream
           test "$(git -C upstream rev-parse --short=8 HEAD)" = 8428a89d
           cp android/native/lib.rs upstream/easytier-contrib/easytier-android-jni/src/lib.rs
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream -> target
+          cache-on-failure: true
+      - name: Compile Rust JNI for ARM64
+        run: |
           cd upstream
-          cargo ndk -t arm64-v8a -p 26 build --release --locked -p easytier-android-jni
+          cargo ndk -t arm64-v8a --platform 26 build --release --locked --package easytier-android-jni
           cd ..
           mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
           cp upstream/target/aarch64-linux-android/release/libeasytier_android_jni.so android/app/src/main/jniLibs/arm64-v8a/
