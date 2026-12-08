@@ -30,6 +30,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Core failed to start' }
           & dist/engine/easytier-cli.exe --help | Out-File cli-help.txt
           if ($LASTEXITCODE -ne 0) { throw 'CLI failed to start' }
+          # Two local nodes, no virtual adapter or external bootstrap.
+          $dir = (Resolve-Path dist/engine).Path
+          $exe = Join-Path $dir 'easytier-core.exe'
+          $cli = Join-Path $dir 'easytier-cli.exe'
+          $env:ET_NETWORK_NAME = 'bp-ci-' + [guid]::NewGuid().ToString('N')
+          $env:ET_NETWORK_SECRET = [guid]::NewGuid().ToString('N')
+          $a = $null; $b = $null
+          try {
+            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--ipv4','10.231.97.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners','tcp://127.0.0.1:21992','--latency-first','--default-protocol','udp','--console-log-level','error') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
+            Start-Sleep -Seconds 2
+            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--ipv4','10.231.97.2/24','--hostname','ci-b','--rpc-portal','127.0.0.1:15993','--instance-name','ci-b','--no-listener','--peers','tcp://127.0.0.1:21992','--latency-first','--default-protocol','udp','--console-log-level','error') -PassThru -RedirectStandardOutput ci-b.out -RedirectStandardError ci-b.err
+            $ok = $false
+            for ($i=0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 2
+              if ($a.HasExited -or $b.HasExited) { throw 'Core exited in smoke test' }
+              $node = (& $cli -r 127.0.0.1:15992 node 2>$null | Out-String)
+              $peer = (& $cli -r 127.0.0.1:15992 peer 2>$null | Out-String)
+              $back = (& $cli -r 127.0.0.1:15993 peer 2>$null | Out-String)
+              if ($node -match '10[.]231[.]97[.]1' -and $peer -match '10[.]231[.]97[.]2' -and $back -match '10[.]231[.]97[.]1') { $ok = $true; break }
+            }
+            if (!$ok) { throw 'Two-node discovery failed' }
+          } finally {
+            if ($a -and !$a.HasExited) { Stop-Process -Id $a.Id -Force }
+            if ($b -and !$b.HasExited) { Stop-Process -Id $b.Id -Force }
+            Remove-Item Env:ET_NETWORK_SECRET -ErrorAction SilentlyContinue
+          }
           Copy-Item target/release/black-pearl.exe, Start.cmd, README.md dist/
           Invoke-WebRequest 'https://raw.githubusercontent.com/EasyTier/EasyTier/v2.6.4/LICENSE' -OutFile dist/engine/UPSTREAM-LICENSE.txt
           Compress-Archive -Path dist/* -DestinationPath Black-Pearl-Windows-x64.zip
@@ -39,8 +65,8 @@ jobs:
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0-alpha.${{ github.run_number }}
-          name: Black Pearl 0.1.0 alpha.${{ github.run_number }}
+          tag_name: v0.2.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.2.0 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
-          body: Windows x64 development preview. Build and unit tests only; real multi-PC Minecraft tests are required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
+          body: Windows x64 development preview. Build, unit tests and local control-plane smoke test; real multi-PC VPN tests required. Unzip and run Start.cmd as administrator. Uses unmodified EasyTier v2.6.4.
