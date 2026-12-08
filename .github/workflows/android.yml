@@ -29,7 +29,7 @@ jobs:
       - name: Install Android SDK and native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler clang cmake pkg-config
+          sudo apt-get install -y protobuf-compiler clang cmake pkg-config mold
           command -v sdkmanager
           sdkmanager --version
           sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
@@ -47,6 +47,17 @@ jobs:
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git upstream
           test "$(git -C upstream rev-parse --short=8 HEAD)" = 8428a89d
           cp android/native/lib.rs upstream/easytier-contrib/easytier-android-jni/src/lib.rs
+      - name: Install Android target for the upstream Rust toolchain
+        working-directory: upstream
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-linux-android
+          rustc --version --verbose
+          rustup target list --installed
+          target_libdir="$(rustc --target aarch64-linux-android --print target-libdir)"
+          ls "$target_libdir"/libcore-*.rlib
+          printf 'pub fn smoke() -> u32 { 42 }\n' > "$RUNNER_TEMP/target-check.rs"
+          rustc --crate-name target_check --crate-type rlib --target aarch64-linux-android "$RUNNER_TEMP/target-check.rs" -o "$RUNNER_TEMP/target-check.rlib"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: upstream -> target
@@ -54,6 +65,8 @@ jobs:
       - name: Compile Rust JNI for ARM64
         run: |
           cd upstream
+          rustup show active-toolchain
+          rustup target list --installed | grep -Fx aarch64-linux-android
           cargo ndk -t arm64-v8a --platform 26 build --release --locked --package easytier-android-jni
           cd ..
           mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
