@@ -5,6 +5,8 @@ use std::{io::Read, net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream}, path::P
 
 const PUBLIC: &str = "tcp://public.easytier.top:11010";
 const RPC: &str = "127.0.0.1:15991";
+const OWNER_IP: &str = "10.126.126.1/24";
+fn address_args(owner:bool)->Vec<&'static str>{if owner{vec!["--ipv4",OWNER_IP]}else{vec!["--dhcp"]}}
 fn engine(name: &str) -> PathBuf {
     let base = std::env::current_exe().unwrap_or_default();
     base.parent().unwrap_or(std::path::Path::new(".")).join("engine").join(if cfg!(windows) {format!("{name}.exe")} else {name.to_string()})
@@ -113,14 +115,14 @@ mod speed;
 mod profiles;
 struct App {
     settings:profiles::Settings, profile_name:String, selected:Option<usize>, storage_error:Option<String>, storage_status:String, page:u8,
-    room: String, secret: String, input: String, nick: String, bootstrap: String,
+    room: String, secret: String, input: String, nick: String, bootstrap: String, owner:bool,
     mode:Mode, autorecover:bool, retry_at:Option<Instant>, retries:u8, speed_rx:Option<mpsc::Receiver<String>>, speed_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, speed_result:String, preview:Option<String>, preview_frame:u8, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
     public: bool, broadcast: bool, child: Option<Child>, rx: Option<mpsc::Receiver<Snapshot>>,
     last: Instant, ip: Option<String>, peers: Vec<Peer>, status: String, online: bool, show_key: bool,
 }
 impl Default for App {
     fn default() -> Self {
-        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,room: String::new(),secret:String::new(),input:String::new(),
+        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,owner:false,room: String::new(),secret:String::new(),input:String::new(),
             nick:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"Player".into()),
             mode:Mode::Latency,autorecover:true,retry_at:None,retries:0,speed_rx:None,speed_cancel:None,speed_result:String::new(),preview:None,preview_frame:0,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
             bootstrap:String::new(),public:true,broadcast:false,child:None,rx:None,last:Instant::now(),
@@ -140,7 +142,7 @@ impl App {
     fn choose_profile(&mut self,i:usize){
         if !self.idle(){return;}
         if let Some(p)=self.settings.networks.get(i).cloned(){
-            self.room=p.room;self.secret=p.secret;self.nick=p.nick;self.bootstrap=p.bootstrap;
+            self.room=p.room;self.secret=p.secret;self.nick=p.nick;self.bootstrap=p.bootstrap;self.owner=p.owner;
             self.public=p.public;self.broadcast=p.broadcast;self.mode=p.mode;self.autorecover=p.autorecover;
             self.profile_name=p.name;self.selected=Some(i);self.input.clear();self.show_key=false;
             self.status="Сохранённая сеть выбрана".into();
@@ -152,7 +154,7 @@ impl App {
         if name.is_empty() || name.chars().count()>64 || !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty(){
             self.storage_status="Укажите название, имя устройства и создайте или импортируйте сеть.".into();return;
         }
-        let profile=profiles::Network{name:name.into(),room:self.room.clone(),secret:self.secret.clone(),nick:self.nick.trim().into(),bootstrap:self.bootstrap.trim().into(),public:self.public,broadcast:self.broadcast,mode:self.mode,autorecover:self.autorecover};
+        let profile=profiles::Network{name:name.into(),room:self.room.clone(),secret:self.secret.clone(),nick:self.nick.trim().into(),bootstrap:self.bootstrap.trim().into(),public:self.public,broadcast:self.broadcast,mode:self.mode,autorecover:self.autorecover,owner:self.owner};
         if let Some(i)=self.settings.networks.iter().position(|p|p.room==profile.room && p.secret==profile.secret){
             self.settings.networks[i]=profile;self.selected=Some(i);
         }else if self.settings.networks.len()<64 {
@@ -165,7 +167,7 @@ impl App {
         self.settings.networks.remove(i);
         self.settings.auto=self.settings.auto.and_then(|a|if a==i{None}else if a>i{Some(a-1)}else{Some(a)});
         if self.selected==Some(i){
-            self.selected=None;self.room.clear();self.secret.clear();self.profile_name.clear();self.show_key=false;
+            self.selected=None;self.room.clear();self.secret.clear();self.owner=false;self.profile_name.clear();self.show_key=false;
             self.status="Сеть удалена с этого компьютера".into();
         }else if self.selected.is_some_and(|a|a>i){self.selected=self.selected.map(|a|a-1);}
         self.persist();
@@ -250,7 +252,7 @@ impl App {
         }
         let mut c=Command::new(&bin);
         hidden(&mut c);
-        c.current_dir(bin.parent().unwrap()).args(["--dhcp","--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--console-log-level","error"])
+        c.current_dir(bin.parent().unwrap()).args(address_args(self.owner)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--console-log-level","error"])
             .env("ET_NETWORK_NAME",&self.room).env("ET_NETWORK_SECRET",&self.secret)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if !peer.is_empty(){c.args(["--peers",peer]);}
@@ -308,7 +310,7 @@ impl App {
                     self.status=if self.online {
                         if self.peers.iter().any(|p|Some(p.ip.as_str())!=self.ip.as_deref()){"Виртуальная сеть активна"}else{"Сеть создана · ожидаем участников"}
                     } else if self.started.is_some_and(|t|t.elapsed()>Duration::from_secs(25)) {"Нет ответа сети. Проверьте права, адаптер и узлы; можно переподключиться."}
-                    else {"Ожидаем виртуальный IPv4…"}.into();}
+                    else {if self.owner{"Запускаем локальный сетевой интерфейс…"}else{"Ожидаем создателя сети и виртуальный IPv4…"}}.into();}
                 Err(mpsc::TryRecvError::Disconnected)=>{self.rx=None;self.online=false;self.ip=None;self.peers.clear();self.status="Не удалось обновить состояние".into();}
                 _=>{}
             }
@@ -357,7 +359,7 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.4.0 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.1 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
@@ -410,16 +412,17 @@ impl eframe::App for App {
                         ui.label("Имя устройства");ui.add(egui::TextEdit::singleline(&mut self.nick).desired_width(f32::INFINITY));
                         ui.add_space(6.);
                         if button(ui,"Создать новую сеть").clicked(){
-                            self.secret=token();self.room=format!("pearl-{}",&token()[..12]);self.selected=None;self.profile_name.clear();self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
+                            self.secret=token();self.room=format!("pearl-{}",&token()[..12]);self.owner=true;self.selected=None;self.profile_name.clear();self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
                         }
                         ui.label("Приглашение от друга");
                         ui.add(egui::TextEdit::singleline(&mut self.input).password(true).hint_text("BP1:…").desired_width(f32::INFINITY));
                         if button(ui,"Принять приглашение").clicked(){
-                            if let Some((r,k))=parse_invite(&self.input){self.room=r;self.secret=k;self.selected=None;self.profile_name.clear();self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
+                            if let Some((r,k))=parse_invite(&self.input){let same=self.room==r && self.secret==k; if !same{self.owner=self.settings.networks.iter().any(|p|p.owner && p.room==r && p.secret==k);self.selected=None;self.profile_name.clear();} self.room=r;self.secret=k;self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
                             else {self.status="Некорректное приглашение".into();}
                         }
                     });
                     if valid_secret(&self.secret) {
+                        ui.label(RichText::new(if self.owner{"Вы создатель сети · постоянный IPv4"}else{"Вы участник · автоматический IPv4"}).weak());
                         ui.add_space(5.);
                         if button(ui,"Скопировать приглашение").clicked(){ctx.copy_text(invite(&self.room,&self.secret));self.status="Приглашение скопировано. Передайте только друзьям.".into();}
                         if button(ui,"Сохранённые сети / сохранить эту сеть").clicked(){self.page=1;}
@@ -538,6 +541,7 @@ fn main()->eframe::Result<()> {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn owner_address_args(){assert_eq!(address_args(true),vec!["--ipv4","10.126.126.1/24"]);assert_eq!(address_args(false),vec!["--dhcp"]);}
     #[test] fn invite_roundtrip(){let s=token();assert_eq!(parse_invite(&invite("pearl-test",&s)),Some(("pearl-test".into(),s)));assert!(parse_invite("BP1:bad room:abc").is_none());}
     #[test] fn peer_parse(){let p=peers_from_table("│ 10.0.0.2 │ Friend │ 1 │ 12.5 │ 0 │ 100 │ 200 │ udp │");assert_eq!(p.len(),1);assert_eq!(p[0].ip,"10.0.0.2");assert_eq!(p[0].route,"Прямой");assert_eq!(p[0].transport,"udp");assert_eq!(p[0].loss,"0");}
     #[test] fn relay_parse(){assert_eq!(route_label("2"),"Через узел (2)");assert_eq!(route_label("-"),"Неизвестно");assert!(peers_from_table("│ 0.0.0.0 │ public │ 1 │ 1 │").is_empty());}

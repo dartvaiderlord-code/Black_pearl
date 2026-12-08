@@ -4,6 +4,7 @@ use super::{Mode,valid_room,valid_secret};
 pub(crate) struct Network{
     pub name:String,pub room:String,pub secret:String,pub nick:String,pub bootstrap:String,
     pub public:bool,pub broadcast:bool,pub mode:Mode,pub autorecover:bool,
+    #[serde(default)] pub owner:bool,
 }
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default)]
@@ -74,6 +75,11 @@ pub(crate) fn save(_: &Settings)->Result<(),String>{Err("Постоянные п
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn old_profile_defaults_to_guest(){
+        let old=r#"{"name":"old","room":"pearl-test","secret":"0123456789abcdef0123456789abcdef0123456789abcdef","nick":"PC","bootstrap":"","public":true,"broadcast":false,"mode":"Latency","autorecover":true}"#;
+        let p:Network=serde_json::from_str(old).unwrap();assert!(!p.owner);
+        let mut p=p;p.owner=true;let round:Network=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();assert!(round.owner);
+    }
     #[test]fn validate_bad_auto(){let mut s=Settings::default();s.auto=Some(0);assert!(validate(&s).is_err());}
     #[test]fn settings_json(){let mut s=Settings::default();s.light=true;let bytes=serde_json::to_vec(&s).unwrap();let decoded:Settings=serde_json::from_slice(&bytes).unwrap();assert!(decoded.light);assert!(validate(&decoded).is_ok());}
     #[cfg(windows)]

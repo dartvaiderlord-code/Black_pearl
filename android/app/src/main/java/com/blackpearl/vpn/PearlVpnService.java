@@ -36,11 +36,11 @@ public final class PearlVpnService extends VpnService {
         if(!START.equals(intent.getAction())||busy||active||cancelled.get())return START_NOT_STICKY;
         try{startForeground(1,notification("Подключение…"));}catch(RuntimeException e){status="Не удалось запустить VPN-службу";stopSelf();return START_NOT_STICKY;}
         busy=true;status="Запуск сетевого ядра…";String code=intent.getStringExtra("code"),nick=intent.getStringExtra("nick"),peer=intent.getStringExtra("peer");
-        int mode=intent.getIntExtra("mode",1);mtu=mode==2?1280:1360;
+        int mode=intent.getIntExtra("mode",1);boolean owner=intent.getBooleanExtra("owner",false);mtu=mode==2?1280:1360;
         worker.post(()->{
             try{
                 if(cancelled.get())return;
-                Invitation invite=Invitation.parse(code==null?"":code);room=invite.room;
+                Invitation parsed=Invitation.parse(code==null?"":code);Invitation invite=new Invitation(parsed.room,parsed.secret,owner);room=invite.room;
                 NativeBridge.start(invite.config(nick==null?"Android":nick,peer==null?Invitation.PUBLIC:peer,mode));
                 core=true;started=SystemClock.elapsedRealtime();worker.post(poll);
             }catch(RuntimeException|LinkageError e){shutdown("Не удалось запустить Rust VPN");}
@@ -69,7 +69,7 @@ public final class PearlVpnService extends VpnService {
                 active=true;busy=false;status=list!=null&&list.length()>0?"Виртуальная сеть активна":"В сети · ожидаем участников";
             }else if(SystemClock.elapsedRealtime()-started>45000){shutdown("Не удалось получить виртуальный IP. Проверьте узел и приглашение.");return;}
             else if(tun!=null){shutdown("Сетевое ядро потеряло адрес");return;}
-            else{status="Ожидание виртуального IPv4…";}
+            else{status="Запуск интерфейса / ожидание виртуального IPv4…";}
             worker.postDelayed(this,3000);
         }catch(Exception|LinkageError e){shutdown("Ошибка VPN: проверьте разрешение и настройки сети");}
     }};

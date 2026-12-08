@@ -36,7 +36,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CLI failed to start' }
           Get-Content cli-help.txt
           Get-Content core-help.txt | Select-String 'latency-first|compression|mtu|rpc-portal|no-tun'
-          # Two local nodes over the runner NIC, no TUN or public bootstrap.
+          # Single owner address, then two local nodes over the runner NIC, no TUN or public bootstrap.
           $dir = (Resolve-Path dist/engine).Path
           $exe = Join-Path $dir 'easytier-core.exe'
           $cli = Join-Path $dir 'easytier-cli.exe'
@@ -78,9 +78,22 @@ jobs:
           $endpoint = "tcp://${hostIp}:21992"
           $a = $null; $b = $null
           try {
-            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.231.97.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners',$endpoint,'--latency-first','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
-            Start-Sleep -Seconds 2
-            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.231.97.2/24','--hostname','ci-b','--rpc-portal','127.0.0.1:15993','--instance-name','ci-b','--no-listener','--peers',$endpoint,'--mtu','1280','--compression','none','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-b.out -RedirectStandardError ci-b.err
+            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--ipv4','10.126.126.1/24','--hostname','ci-a','--rpc-portal','127.0.0.1:15992','--instance-name','ci-a','--listeners',$endpoint,'--latency-first','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-a.out -RedirectStandardError ci-a.err
+            # Verify the creator receives its static address before any other node starts.
+            $soloOk = $false
+            for ($i=0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 1
+              if ($a.HasExited) { Get-Content ci-a.err,ci-a.out; throw 'Solo owner exited' }
+              try {
+                $soloNode = (& $cli -p 127.0.0.1:15992 -o json node 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop
+                $soloPeers = @(( & $cli -p 127.0.0.1:15992 -o json peer 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+                if ($soloNode.ipv4_addr -eq '10.126.126.1/24' -and @($soloPeers | Where-Object { $_.cost -ne 'Local' }).Count -eq 0) {
+                  $soloOk = $true; Write-Host 'Solo owner received IPv4 with no remote peers'; break
+                }
+              } catch { Write-Host 'Waiting for solo owner RPC' }
+            }
+            if (!$soloOk) { throw 'Solo owner IPv4 check failed' }
+            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--no-tun','--bind-device','false','--dhcp','--hostname','ci-b','--rpc-portal','127.0.0.1:15993','--instance-name','ci-b','--no-listener','--peers',$endpoint,'--mtu','1280','--compression','none','--default-protocol','udp','--console-log-level','warn') -PassThru -RedirectStandardOutput ci-b.out -RedirectStandardError ci-b.err
             $ok = $false
             for ($i=0; $i -lt 30; $i++) {
               Start-Sleep -Seconds 2
@@ -92,10 +105,10 @@ jobs:
                 $pa = @($peer | ConvertFrom-Json -ErrorAction Stop)
                 $pb = @($back | ConvertFrom-Json -ErrorAction Stop)
                 $na = $node | ConvertFrom-Json -ErrorAction Stop
-                if ($na.ipv4_addr -eq '10.231.97.1/24' -and
-                    ($pa | Where-Object { $_.ipv4 -eq '10.231.97.2' -and $_.cost -ne 'Local' }) -and
-                    ($pb | Where-Object { $_.ipv4 -eq '10.231.97.1' -and $_.cost -ne 'Local' })) {
-                  $ok = $true; Write-Host 'Both nodes discovered each other'; break
+                if ($na.ipv4_addr -eq '10.126.126.1/24' -and
+                    ($pa | Where-Object { $_.ipv4 -eq '10.126.126.2' -and $_.cost -ne 'Local' }) -and
+                    ($pb | Where-Object { $_.ipv4 -eq '10.126.126.1' -and $_.cost -ne 'Local' })) {
+                  $ok = $true; Write-Host 'DHCP guest received a distinct IP and both nodes discovered each other'; break
                 }
               } catch { Write-Host 'Waiting for valid peer JSON' }
             }
@@ -114,8 +127,8 @@ jobs:
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.4.0-alpha.${{ github.run_number }}
-          name: Black Pearl 0.4.0 alpha.${{ github.run_number }}
+          tag_name: v0.5.1-alpha.${{ github.run_number }}
+          name: Black Pearl 0.5.1 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
           fail_on_unmatched_files: true
@@ -136,7 +149,7 @@ jobs:
         if: success() && hashFiles('Black-Pearl-Setup.exe') != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.4.0-alpha.${{ github.run_number }}
+          tag_name: v0.5.1-alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Setup.exe
           fail_on_unmatched_files: true
