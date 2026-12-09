@@ -40,9 +40,22 @@ mod win {
         use windows_sys::Win32::NetworkManagement::IpHelper::SetIpInterfaceEntry;
         let mut row=ipv4_interface(index)?;
         if row.NlMtu!=MTU as u32{
+            // Microsoft requires SitePrefixLength == 0 for AF_INET writes.
+            // GetIpInterfaceEntry may return a nonzero/invalid value for this field.
+            // https://learn.microsoft.com/windows/win32/api/netioapi/nf-netioapi-setipinterfaceentry
+            let old_prefix=row.SitePrefixLength;
+            row.SitePrefixLength=0;
             row.NlMtu=MTU as u32;
             let code=unsafe{SetIpInterfaceEntry(&mut row)};
-            if code!=0{return Err(anyhow!("SetIpInterfaceEntry(AF_INET, {index}): {}",std::io::Error::from_raw_os_error(code as i32)));}
+            if code!=0{
+                let native_error=std::io::Error::from_raw_os_error(code as i32);
+                // Alternative system configuration path, never accept success without AF_INET readback.
+                let interface=format!("interface={index}");
+                let mtu=format!("mtu={MTU}");
+                let fallback=netsh(&["interface","ipv4","set","subinterface",&interface,&mtu,"store=active"]);
+                let actual=ipv4_interface(index)?.NlMtu;
+                if actual!=MTU as u32{return Err(anyhow!("SetIpInterfaceEntry(AF_INET, {index}): {native_error}; original SitePrefixLength={old_prefix}; netsh={fallback:?}; actual IPv4 MTU={actual}"));}
+            }
         }
         let actual=ipv4_interface(index)?.NlMtu;
         if actual!=MTU as u32{return Err(anyhow!("IPv4 MTU not applied: expected {MTU}, got {actual}"));}

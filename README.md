@@ -26,3 +26,6 @@ cargo build --release --manifest-path mesh-core/Cargo.toml
 
 ### Исправление проверки MTU Windows
 Предыдущая CI-проверка установила IPv4 10.77.77.7 без шлюза, но сравнила MTU драйвера WinTun (65535) с MTU IPv4 (1280). Теперь приложение настраивает и читает поле NlMtu именно IPv4-интерфейса через GetIpInterfaceEntry/SetIpInterfaceEntry, повторяет проверку IP, маски, MTU и отсутствия IPv4-шлюза. Link MTU выводится отдельно для диагностики, не является критерием IPv4 MTU. Обязательный smoke test сохранён. Результат новой сборки должен подтвердить исправление.
+
+### Windows: ERROR_INVALID_PARAMETER (87)
+CI предыдущего коммита подтвердил ошибку SetIpInterfaceEntry при установке IPv4 MTU. В соответствии с Microsoft Learn для записи AF_INET поле SitePrefixLength теперь всегда обнуляется. При ошибке предусмотрена альтернативная настройка netsh по индексу; успех принимается только после чтения реального NlMtu=1280. Обязательная проверка WinTun и выпуска сохранена. Источник: https://learn.microsoft.com/windows/win32/api/netioapi/nf-netioapi-setipinterfaceentry .
