@@ -20,3 +20,6 @@ cargo test --manifest-path mesh-core/Cargo.toml
 cargo build --release --manifest-path mesh-core/Cargo.toml
 ```
 [Инструкция диагностического клиента](mesh-core/README.md). Основной CI: [Black Pearl 0.7](https://github.com/dartvaiderlord-code/Black_pearl/actions/workflows/mesh-core.yml). Автоматическая публикация старых EasyTier-сборок из main отключена; старые релизы не удалены. [Сборка и публикация приложений](https://github.com/dartvaiderlord-code/Black_pearl/actions/workflows/mesh-release.yml).
+
+### Windows: исправление запуска адаптера
+После первой сборки EXE/APK проверка WinTun не прошла. Сессия теперь запускается до назначения IP; настройка IPv4 и MTU выполняется по числовому индексу интерфейса с повторными попытками, без шлюза по умолчанию. Проверка ждёт появления адреса, маски и проверяет MTU/шлюзы; подробный журнал `wintun-smoke.log` прикладывается к CI. ZIP доступен как артефакт даже при сбое теста; публикация релиза по-прежнему требует успешной проверки адаптера. Реальный результат повторной сборки ещё не подтверждён.

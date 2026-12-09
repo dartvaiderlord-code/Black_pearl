@@ -8,14 +8,41 @@ mod win {
     use eframe::egui::{self,RichText};
     use std::{sync::{Arc,mpsc},time::Duration,net::{IpAddr,Ipv4Addr}};
     fn elevated()->bool{#[link(name="shell32")]extern "system"{fn IsUserAnAdmin()->i32;}unsafe{IsUserAnAdmin()!=0}}
+    // Use the numeric interface index, not a quoted alias containing spaces.
+    // Keep the session active while Windows configures the interface.
+    fn netsh(args:&[&str])->Result<()>{
+        use std::os::windows::process::CommandExt;
+        let out=std::process::Command::new("netsh.exe").args(args).creation_flags(0x08000000).output()?;
+        if !out.status.success(){return Err(anyhow!("netsh {:?}: {}\n{}\n{}",args,out.status,String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr)));}
+        Ok(())
+    }
+    fn retry<T>(stage:&str,mut f:impl FnMut()->Result<T>)->Result<T>{
+        let mut last=None;
+        for _ in 0..20{
+            match f(){Ok(v)=>return Ok(v),Err(e)=>last=Some(e)}
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err(anyhow!("{stage}: {}",last.map(|e|format!("{e:#}")).unwrap_or_default()))
+    }
     fn adapter(ip:Ipv4Addr)->Result<Arc<wintun::Session>>{
         if !elevated(){return Err(anyhow!("Запустите Black Pearl от администратора (Start.cmd)"));}
         let dll=std::env::current_exe()?.parent().ok_or_else(||anyhow!("Нет каталога программы"))?.join("wintun.dll");
         let w=unsafe{wintun::load_from_path(dll)}.map_err(|e|anyhow!("WinTun: {e}"))?;
         let a=wintun::Adapter::create(&w,"Black Pearl Direct","BlackPearl",None).map_err(|e|anyhow!("Адаптер: {e}"))?;
-        a.set_network_addresses_tuple(IpAddr::V4(ip),"255.255.255.0".parse()?,None).map_err(|e|anyhow!("IPv4: {e}"))?;
-        a.set_mtu(MTU).map_err(|e|anyhow!("MTU: {e}"))?;
         let session=Arc::new(a.start_session(4*1024*1024).map_err(|e|anyhow!("TUN session: {e}"))?);
+        let index=a.get_adapter_index().map_err(|e|anyhow!("Interface index: {e}"))?.to_string();
+        let name=format!("name={index}");
+        let address=format!("address={ip}");
+        retry("IPv4 assignment",||netsh(&["interface","ipv4","set","address",&name,"source=static",&address,"mask=255.255.255.0","gateway=none","store=active"]))?;
+        let mtu=format!("mtu={MTU}");
+        retry("IPv4 MTU",||netsh(&["interface","ipv4","set","subinterface",&index,&mtu,"store=active"]))?;
+        retry("IPv4 verification",||{
+            let ips=a.get_addresses().map_err(|e|anyhow!("{e}"))?;
+            if !ips.contains(&IpAddr::V4(ip)){return Err(anyhow!("Interface {index}: expected {ip}, actual {ips:?}"));}
+            let mask=a.get_netmask_of_address(&IpAddr::V4(ip)).map_err(|e|anyhow!("{e}"))?;
+            if mask!=IpAddr::V4(Ipv4Addr::new(255,255,255,0)){return Err(anyhow!("Unexpected subnet mask: {mask}"));}
+            Ok(())
+        })?;
         Ok(session)
     }
     fn pump(mesh:&mut Mesh,tun:&Option<Arc<wintun::Session>>)->Result<()>{
@@ -107,8 +134,18 @@ mod win {
     }
     pub fn main()->eframe::Result<()>{
         if std::env::args().any(|a|a=="--smoke"){
-            let result=adapter(Ipv4Addr::new(10,77,77,7)).and_then(|s|{let a=s.get_adapter();let ips=a.get_addresses().map_err(|e|anyhow!("{e}"))?;if !ips.contains(&"10.77.77.7".parse::<IpAddr>()?){return Err(anyhow!("IP not installed"));}Ok(())});
-            std::process::exit(if result.is_ok(){0}else{1});
+            let result=adapter(Ipv4Addr::new(10,77,77,7)).and_then(|s|{
+                let a=s.get_adapter();
+                let ips=a.get_addresses().map_err(|e|anyhow!("Read addresses: {e}"))?;
+                let mtu=a.get_mtu().map_err(|e|anyhow!("Read MTU: {e}"))?;
+                let gateways=a.get_gateways().map_err(|e|anyhow!("Read gateways: {e}"))?;
+                if !ips.contains(&IpAddr::V4(Ipv4Addr::new(10,77,77,7)))||mtu!=MTU||gateways.iter().any(|g|g.is_ipv4()&&!g.is_unspecified()){return Err(anyhow!("Unexpected adapter config: IPs={ips:?}, MTU={mtu}, gateways={gateways:?}"));}
+                Ok(format!("WinTun OK: IPs={ips:?}, MTU={mtu}, gateways={gateways:?}"))
+            });
+            let (code,report)=match result{Ok(v)=>(0,v),Err(e)=>(1,format!("WinTun error: {e:#}"))};
+            let path=std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join("wintun-smoke.log"))).unwrap_or_else(||std::path::PathBuf::from("wintun-smoke.log"));
+            if std::fs::write(path,report).is_err(){std::process::exit(2);}
+            std::process::exit(code);
         }
         eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([560.,690.]),..Default::default()},Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::default()))}))
     }

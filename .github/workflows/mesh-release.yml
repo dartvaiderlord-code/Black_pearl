@@ -36,16 +36,26 @@ jobs:
           Copy-Item unpack/wintun/LICENSE.txt dist/Wintun-LICENSE.txt
           Copy-Item mesh-core/target/release/black-pearl.exe,Start.cmd,README.md dist/
           Compress-Archive -Path dist/* -DestinationPath Black-Pearl-Windows-x64.zip
-      - name: Verify real Windows adapter creation
-        shell: pwsh
-        run: |
-          $p = Start-Process (Resolve-Path dist/black-pearl.exe) -ArgumentList '--smoke' -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "Wintun adapter smoke failed: $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: Black-Pearl-Windows-x64
           path: Black-Pearl-Windows-x64.zip
           if-no-files-found: error
+      - name: Verify real Windows adapter creation
+        shell: pwsh
+        run: |
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Host "Elevated: $($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
+          $p = Start-Process (Resolve-Path dist/black-pearl.exe) -ArgumentList '--smoke' -PassThru -Wait
+          if (Test-Path dist/wintun-smoke.log) { Get-Content dist/wintun-smoke.log -Encoding UTF8 } else { Write-Host 'No smoke report created' }
+          if ($p.ExitCode -ne 0) { throw "Wintun adapter smoke failed: $($p.ExitCode)" }
+      - name: Upload adapter diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wintun-smoke-log
+          path: dist/wintun-smoke.log
+          if-no-files-found: warn
   android:
     runs-on: ubuntu-24.04
     steps:
