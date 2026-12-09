@@ -1,13 +1,14 @@
-name: Android preview
+name: Legacy EasyTier Android 0.6.0 (archived)
 on:
   push:
-    branches: [main]
+    branches: [legacy/easytier-0.6.0]
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   android:
+    if: github.ref == 'refs/heads/legacy/easytier-0.6.0'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

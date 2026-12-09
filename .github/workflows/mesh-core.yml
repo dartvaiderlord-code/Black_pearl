@@ -1,4 +1,4 @@
-name: Direct mesh 0.7 development tests
+name: Black Pearl 0.7 — main Rust core
 on:
   push:
     branches: [main]
@@ -26,7 +26,7 @@ jobs:
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: Direct-mesh-diagnostic-${{ matrix.os }}
+          name: Black-Pearl-0.7-core-${{ matrix.os }}
           path: mesh-core/target/release/black-pearl-mesh*
           if-no-files-found: error
   android-core:
@@ -36,4 +36,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - run: cargo check --manifest-path mesh-core/Cargo.toml --target aarch64-linux-android --lib
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: 'true'
+      - name: Configure Android NDK compiler
+        shell: bash
+        run: |
+          sdkmanager --install 'ndk;28.2.13676358'
+          ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/aarch64-linux-android26-clang"
+          test -x "$bin/llvm-ar"
+          "$bin/aarch64-linux-android26-clang" --version
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mesh-core -> target
+          key: android-arm64-ndk28
+      - name: Compile ARM64 Rust library
+        run: cargo build --manifest-path mesh-core/Cargo.toml --target aarch64-linux-android --release --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Black-Pearl-0.7-core-android-arm64
+          path: mesh-core/target/aarch64-linux-android/release/libblack_pearl_mesh.rlib
+          if-no-files-found: error

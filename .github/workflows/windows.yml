@@ -1,13 +1,14 @@
-name: Windows preview
+name: Legacy EasyTier Windows 0.6.0 (archived)
 on:
   push:
-    branches: [main]
+    branches: [legacy/easytier-0.6.0]
     paths: ['src/**', 'Cargo.toml', 'Start.cmd', 'installer.iss', '.github/workflows/windows.yml']
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
+    if: github.ref == 'refs/heads/legacy/easytier-0.6.0'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
