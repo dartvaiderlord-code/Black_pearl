@@ -24,23 +24,50 @@ mod win {
         }
         Err(anyhow!("{stage}: {}",last.map(|e|format!("{e:#}")).unwrap_or_default()))
     }
+    // WinTun's link MTU is not the IPv4 network-layer MTU.
+    // Query and configure the actual AF_INET row for this interface.
+    fn ipv4_interface(index:u32)->Result<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW>{
+        use windows_sys::Win32::{NetworkManagement::IpHelper::{GetIpInterfaceEntry,InitializeIpInterfaceEntry,MIB_IPINTERFACE_ROW},Networking::WinSock::AF_INET};
+        let mut row:MIB_IPINTERFACE_ROW=unsafe{std::mem::zeroed()};
+        unsafe{InitializeIpInterfaceEntry(&mut row);}
+        row.Family=AF_INET;
+        row.InterfaceIndex=index;
+        let code=unsafe{GetIpInterfaceEntry(&mut row)};
+        if code!=0{return Err(anyhow!("GetIpInterfaceEntry(AF_INET, {index}): {}",std::io::Error::from_raw_os_error(code as i32)));}
+        Ok(row)
+    }
+    fn configure_ipv4_mtu(index:u32)->Result<()>{
+        use windows_sys::Win32::NetworkManagement::IpHelper::SetIpInterfaceEntry;
+        let mut row=ipv4_interface(index)?;
+        if row.NlMtu!=MTU as u32{
+            row.NlMtu=MTU as u32;
+            let code=unsafe{SetIpInterfaceEntry(&mut row)};
+            if code!=0{return Err(anyhow!("SetIpInterfaceEntry(AF_INET, {index}): {}",std::io::Error::from_raw_os_error(code as i32)));}
+        }
+        let actual=ipv4_interface(index)?.NlMtu;
+        if actual!=MTU as u32{return Err(anyhow!("IPv4 MTU not applied: expected {MTU}, got {actual}"));}
+        Ok(())
+    }
     fn adapter(ip:Ipv4Addr)->Result<Arc<wintun::Session>>{
         if !elevated(){return Err(anyhow!("Запустите Black Pearl от администратора (Start.cmd)"));}
         let dll=std::env::current_exe()?.parent().ok_or_else(||anyhow!("Нет каталога программы"))?.join("wintun.dll");
         let w=unsafe{wintun::load_from_path(dll)}.map_err(|e|anyhow!("WinTun: {e}"))?;
         let a=wintun::Adapter::create(&w,"Black Pearl Direct","BlackPearl",None).map_err(|e|anyhow!("Адаптер: {e}"))?;
         let session=Arc::new(a.start_session(4*1024*1024).map_err(|e|anyhow!("TUN session: {e}"))?);
-        let index=a.get_adapter_index().map_err(|e|anyhow!("Interface index: {e}"))?.to_string();
+        let index=a.get_adapter_index().map_err(|e|anyhow!("Interface index: {e}"))?;
         let name=format!("name={index}");
         let address=format!("address={ip}");
         retry("IPv4 assignment",||netsh(&["interface","ipv4","set","address",&name,"source=static",&address,"mask=255.255.255.0","gateway=none","store=active"]))?;
-        let mtu=format!("mtu={MTU}");
-        retry("IPv4 MTU",||netsh(&["interface","ipv4","set","subinterface",&index,&mtu,"store=active"]))?;
+        retry("IPv4 MTU",||configure_ipv4_mtu(index))?;
         retry("IPv4 verification",||{
             let ips=a.get_addresses().map_err(|e|anyhow!("{e}"))?;
             if !ips.contains(&IpAddr::V4(ip)){return Err(anyhow!("Interface {index}: expected {ip}, actual {ips:?}"));}
             let mask=a.get_netmask_of_address(&IpAddr::V4(ip)).map_err(|e|anyhow!("{e}"))?;
             if mask!=IpAddr::V4(Ipv4Addr::new(255,255,255,0)){return Err(anyhow!("Unexpected subnet mask: {mask}"));}
+            let mtu=ipv4_interface(index)?.NlMtu;
+            if mtu!=MTU as u32{return Err(anyhow!("Unexpected IPv4 MTU: {mtu}"));}
+            let gateways=a.get_gateways().map_err(|e|anyhow!("Read gateways: {e}"))?;
+            if gateways.iter().any(|g|g.is_ipv4()&&!g.is_unspecified()){return Err(anyhow!("Unexpected IPv4 gateways: {gateways:?}"));}
             Ok(())
         })?;
         Ok(session)
@@ -137,10 +164,12 @@ mod win {
             let result=adapter(Ipv4Addr::new(10,77,77,7)).and_then(|s|{
                 let a=s.get_adapter();
                 let ips=a.get_addresses().map_err(|e|anyhow!("Read addresses: {e}"))?;
-                let mtu=a.get_mtu().map_err(|e|anyhow!("Read MTU: {e}"))?;
+                let index=a.get_adapter_index().map_err(|e|anyhow!("Interface index: {e}"))?;
+                let mtu=ipv4_interface(index)?.NlMtu as usize;
+                let link_mtu=a.get_mtu().ok();
                 let gateways=a.get_gateways().map_err(|e|anyhow!("Read gateways: {e}"))?;
                 if !ips.contains(&IpAddr::V4(Ipv4Addr::new(10,77,77,7)))||mtu!=MTU||gateways.iter().any(|g|g.is_ipv4()&&!g.is_unspecified()){return Err(anyhow!("Unexpected adapter config: IPs={ips:?}, MTU={mtu}, gateways={gateways:?}"));}
-                Ok(format!("WinTun OK: IPs={ips:?}, MTU={mtu}, gateways={gateways:?}"))
+                Ok(format!("WinTun OK: IPs={ips:?}, IPv4 MTU={mtu}, link MTU={link_mtu:?}, gateways={gateways:?}"))
             });
             let (code,report)=match result{Ok(v)=>(0,v),Err(e)=>(1,format!("WinTun error: {e:#}"))};
             let path=std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join("wintun-smoke.log"))).unwrap_or_else(||std::path::PathBuf::from("wintun-smoke.log"));

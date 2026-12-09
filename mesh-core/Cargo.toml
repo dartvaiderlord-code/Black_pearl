@@ -20,6 +20,7 @@ crate-type = ["rlib", "cdylib"]
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 wintun = "=0.5.1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 jni = "0.21"
