@@ -52,7 +52,7 @@ public final class PearlVpnService extends VpnService {
         if(stopping||cancelled.get()||!core)return;
         try{
             JSONObject snap=new JSONObject(NativeBridge.snapshot());
-            if(snap.optBoolean("failed")){shutdown(hostRole?"Ошибка ядра хоста. Проверьте, свободен ли TCP-порт 11077 и разрешён ли VPN.":"Ошибка ядра участника. Проверьте начальный узел и перезапустите VPN.");return;}
+            if(snap.optBoolean("failed")){shutdown("Rust-ядро сообщило об ошибке. Проверьте настройки узла и перезапустите VPN.");return;}
             String next=snap.optString("ip","");
             int prefix=snap.optInt("prefix",0);
             if(snap.optBoolean("running")&&next.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")&&!next.equals("0.0.0.0")&&prefix>=8&&prefix<=30){
