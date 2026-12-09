@@ -1,7 +1,7 @@
 name: Android preview
 on:
   push:
-    branches: [main]
+    branches: [experimental/hotspot-0.5.4]
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
@@ -87,9 +87,10 @@ jobs:
           if-no-files-found: error
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.4-android-alpha.${{ github.run_number }}
-          name: Black Pearl Android 0.5.4 alpha.${{ github.run_number }}
+          tag_name: v0.5.4-android-experimental.${{ github.run_number }}
+          name: Black Pearl Android 0.5.4 — EXPERIMENTAL / NON-CANON.${{ github.run_number }}
           prerelease: true
+          make_latest: false
           files: Black-Pearl-Android-arm64.apk
           fail_on_unmatched_files: true
-          body: ARM64 Android 8+ experimental client, native Java UI and EasyTier Rust v2.6.4 JNI. Debug-signed APK; upgrade may require uninstalling an earlier build. Build and signature checks only, real VPNService and Windows interoperability require device testing.
+          body: NON-CANON experiment for phone hotspot direct bootstrap. Not part of main development. Canonical baseline is 0.5.3. ARM64 Android 8+ experimental client, native Java UI and EasyTier Rust v2.6.4 JNI. Debug-signed APK; upgrade may require uninstalling an earlier build. Build and signature checks only, real VPNService and Windows interoperability require device testing.
