@@ -3,7 +3,16 @@ use eframe::egui::{self, Color32, RichText};
 use rand::{rngs::OsRng, RngCore};
 use std::{io::Read, net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream}, path::PathBuf, process::{Child, Command, Stdio}, sync::mpsc, time::{Duration, Instant}};
 
-const PUBLIC: &str = "tcp://public.easytier.top:11010";
+const PUBLIC: &[&str] = &["tcp://public.easytier.top:11010","udp://public.easytier.top:11010","tcp://public.easytier.cn:11010","udp://public.easytier.cn:11010"];
+fn private_hint(ip:&str)->Option<Ipv4Addr>{
+    ip.parse::<Ipv4Addr>().ok().filter(|a|a.is_private() && !a.is_loopback() && !a.is_unspecified() && a.octets()[..3]!=[10,77,77] && a.octets()[..3]!=[10,126,126])
+}
+fn peer_candidates(public:bool,manual:&str,hint:Option<Ipv4Addr>)->Vec<String>{
+    if !public{return if manual.is_empty(){vec![]}else{vec![manual.to_owned()]};}
+    let mut peers=Vec::new();
+    if let Some(ip)=hint{peers.push(format!("tcp://{ip}:11077"));}
+    peers.extend(PUBLIC.iter().map(|p|p.to_string()));peers
+}
 const RPC: &str = "127.0.0.1:15991";
 const OWNER_IP: &str = "10.77.77.7/24";
 const LEGACY_OWNER_IP: &str = "10.126.126.1/24";
@@ -67,13 +76,16 @@ fn token() -> String {
 }
 fn valid_secret(s: &str) -> bool { s.len() == 48 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn valid_room(s: &str) -> bool { !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
-fn invite(room: &str, secret: &str) -> String { format!("BP1:{room}:{secret}") }
-fn parse_invite(s: &str) -> Option<(String, String)> {
-    let mut parts = s.trim().split(':');
-    if parts.next()? != "BP1" {return None;}
-    let (r,k) = (parts.next()?,parts.next()?);
-    if parts.next().is_some() || !valid_room(r) || !valid_secret(k) {return None;}
-    Some((r.to_owned(),k.to_owned()))
+fn invite(room:&str,secret:&str,hint:Option<Ipv4Addr>)->String{
+    match hint{Some(ip)=>format!("BP2:{room}:{secret}:{ip}:11077"),None=>format!("BP1:{room}:{secret}")}
+}
+fn parse_invite(s:&str)->Option<(String,String,Option<Ipv4Addr>)>{
+    let mut parts=s.trim().split(':');
+    let version=parts.next()?;
+    let (r,k)=(parts.next()?,parts.next()?);
+    if !valid_room(r)||!valid_secret(k){return None;}
+    let hint=match version{"BP1"=>None,"BP2"=>{let ip=private_hint(parts.next()?)?;if parts.next()? != "11077"{return None;}Some(ip)},_=>return None};
+    if parts.next().is_some(){return None;}Some((r.to_owned(),k.to_owned(),hint))
 }
 fn cli(args: &[&str]) -> Result<String,String> {
     let mut c = Command::new(engine("easytier-cli"));
@@ -159,7 +171,7 @@ mod core_log;
 const DIRECT_PORT:u16=11077;
 struct App {
     settings:profiles::Settings, profile_name:String, selected:Option<usize>, storage_error:Option<String>, storage_status:String, page:u8,
-    room: String, secret: String, input: String, nick: String, bootstrap: String, owner:bool,
+    room: String, secret: String, input: String, nick: String, bootstrap: String, owner:bool, hint:Option<Ipv4Addr>,
     core_log:core_log::CoreLog, last_core_error:String, direct_port:Option<u16>,
     mode:Mode, autorecover:bool, retry_at:Option<Instant>, retries:u8, speed_rx:Option<mpsc::Receiver<String>>, speed_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, speed_result:String, preview:Option<String>, preview_frame:u8, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
     public: bool, broadcast: bool, child: Option<Child>, rx: Option<mpsc::Receiver<Snapshot>>,
@@ -167,7 +179,7 @@ struct App {
 }
 impl Default for App {
     fn default() -> Self {
-        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,owner:false,core_log:core_log::CoreLog::default(),last_core_error:String::new(),direct_port:None,room: String::new(),secret:String::new(),input:String::new(),
+        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,owner:false,hint:None,core_log:core_log::CoreLog::default(),last_core_error:String::new(),direct_port:None,room: String::new(),secret:String::new(),input:String::new(),
             nick:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"Player".into()),
             mode:Mode::Latency,autorecover:true,retry_at:None,retries:0,speed_rx:None,speed_cancel:None,speed_result:String::new(),preview:None,preview_frame:0,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
             bootstrap:String::new(),public:true,broadcast:false,child:None,rx:None,last:Instant::now(),
@@ -187,7 +199,7 @@ impl App {
     fn choose_profile(&mut self,i:usize){
         if !self.idle(){return;}
         if let Some(p)=self.settings.networks.get(i).cloned(){
-            self.room=p.room;self.secret=p.secret;self.nick=p.nick;self.bootstrap=p.bootstrap;self.owner=p.owner;
+            self.room=p.room;self.secret=p.secret;self.nick=p.nick;self.bootstrap=p.bootstrap;self.owner=p.owner;self.hint=p.hint.as_deref().and_then(private_hint);
             self.public=p.public;self.broadcast=p.broadcast;self.mode=p.mode;self.autorecover=p.autorecover;
             self.profile_name=p.name;self.selected=Some(i);self.input.clear();self.show_key=false;
             self.status="Сохранённая сеть выбрана".into();
@@ -199,7 +211,7 @@ impl App {
         if name.is_empty() || name.chars().count()>64 || !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty(){
             self.storage_status="Укажите название, имя устройства и создайте или импортируйте сеть.".into();return;
         }
-        let profile=profiles::Network{name:name.into(),room:self.room.clone(),secret:self.secret.clone(),nick:self.nick.trim().into(),bootstrap:self.bootstrap.trim().into(),public:self.public,broadcast:self.broadcast,mode:self.mode,autorecover:self.autorecover,owner:self.owner};
+        let profile=profiles::Network{name:name.into(),room:self.room.clone(),secret:self.secret.clone(),nick:self.nick.trim().into(),bootstrap:self.bootstrap.trim().into(),public:self.public,broadcast:self.broadcast,mode:self.mode,autorecover:self.autorecover,owner:self.owner,hint:if self.owner{None}else{self.hint.map(|a|a.to_string())}};
         if let Some(i)=self.settings.networks.iter().position(|p|p.room==profile.room && p.secret==profile.secret){
             self.settings.networks[i]=profile;self.selected=Some(i);
         }else if self.settings.networks.len()<64 {
@@ -212,7 +224,7 @@ impl App {
         self.settings.networks.remove(i);
         self.settings.auto=self.settings.auto.and_then(|a|if a==i{None}else if a>i{Some(a-1)}else{Some(a)});
         if self.selected==Some(i){
-            self.selected=None;self.room.clear();self.secret.clear();self.owner=false;self.profile_name.clear();self.show_key=false;
+            self.selected=None;self.room.clear();self.secret.clear();self.owner=false;self.hint=None;self.profile_name.clear();self.show_key=false;
             self.status="Сеть удалена с этого компьютера".into();
         }else if self.selected.is_some_and(|a|a>i){self.selected=self.selected.map(|a|a-1);}
         self.persist();
@@ -282,6 +294,12 @@ impl App {
             let _=tx.send(result.unwrap_or_else(|e|format!("Тест не завершён: {e}")));
         });
     }
+    fn invitation_code(&self)->String{
+        let hint=if self.owner{
+            if self.online && self.direct_port==Some(DIRECT_PORT){core_log::local_ipv4().and_then(|ip|private_hint(&ip.to_string()))}else{None}
+        }else{self.hint};
+        invite(&self.room,&self.secret,hint)
+    }
     fn start(&mut self) {
         if !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty() {
             self.status="Введите имя устройства и создайте или импортируйте сеть".into();return;
@@ -289,8 +307,8 @@ impl App {
         if !core_log::is_elevated(){
             self.status="Для виртуального адаптера нужны права администратора. Закройте приложение и запустите Start.cmd.".into();return;
         }
-        let peer=if self.public {PUBLIC} else {self.bootstrap.trim()};
-        if !peer.is_empty() && !(peer.starts_with("udp://") || peer.starts_with("tcp://")) {
+        let peer=self.bootstrap.trim();
+        if !self.public && !peer.is_empty() && !(peer.starts_with("udp://") || peer.starts_with("tcp://")) {
             self.status="Адрес узла должен начинаться с udp:// или tcp://".into();return;
         }
         if TcpListener::bind(RPC).is_err(){self.status="Локальный RPC-порт занят. Закройте другой экземпляр.".into();return;}
@@ -305,7 +323,8 @@ impl App {
         c.current_dir(bin.parent().unwrap()).args(address_args(self.owner,&self.room)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--bind-device","false","--console-log-level","warn","--listeners",&tcp,"udp://0.0.0.0:0"])
             .env("ET_NETWORK_NAME",&self.room).env("ET_NETWORK_SECRET",&self.secret)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if !peer.is_empty(){c.args(["--peers",peer]);}
+        let peers=peer_candidates(self.public,peer,if self.owner{None}else{self.hint});
+        for peer in peers{c.args(["--peers",peer.as_str()]);}
         match self.mode {
             Mode::Latency=>{c.arg("--latency-first");}
             Mode::Speed=>{c.args(["--compression","none"]);}
@@ -414,7 +433,7 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.3 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.6.0 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
@@ -480,22 +499,24 @@ impl eframe::App for App {
                         ui.label("Имя устройства");ui.add(egui::TextEdit::singleline(&mut self.nick).desired_width(f32::INFINITY));
                         ui.add_space(6.);
                         if button(ui,"Создать новую сеть").clicked(){
-                            self.secret=token();self.room=new_room();self.owner=true;self.selected=None;self.profile_name=room_title(&self.room);self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
+                            self.secret=token();self.room=new_room();self.owner=true;self.hint=None;self.selected=None;self.profile_name=room_title(&self.room);self.show_key=false;self.status="Сеть создана. Нажмите Подключиться.".into();
                         }
                         ui.label("Приглашение от друга");
                         ui.add(egui::TextEdit::singleline(&mut self.input).password(true).hint_text("BP1:…").desired_width(f32::INFINITY));
                         if button(ui,"Принять приглашение").clicked(){
-                            if let Some((r,k))=parse_invite(&self.input){let same=self.room==r && self.secret==k; if !same{self.owner=self.settings.networks.iter().any(|p|p.owner && p.room==r && p.secret==k);self.selected=None;self.profile_name=room_title(&r);} self.room=r;self.secret=k;self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
+                            if let Some((r,k,hint))=parse_invite(&self.input){let same=self.room==r && self.secret==k; if !same{self.owner=self.settings.networks.iter().any(|p|p.owner && p.room==r && p.secret==k);self.selected=None;self.profile_name=room_title(&r);} self.room=r;self.secret=k;self.hint=if self.owner{None}else{hint};self.show_key=false;self.input.clear();self.status="Приглашение принято".into();}
                             else {self.status="Некорректное приглашение".into();}
                         }
                     });
                     if valid_secret(&self.secret) {
                         ui.label(RichText::new(if self.owner{"Вы создатель сети · постоянный IPv4"}else{"Вы участник · автоматический IPv4"}).weak());
+                        if self.owner && !self.online {ui.label(RichText::new("Скопируйте приглашение после подключения хоста: в него добавится локальный адрес, если он доступен.").small().weak());}
+                        if !self.owner && self.hint.is_some(){ui.label(RichText::new("Приглашение содержит прямой адрес хоста. Автоматический режим проверит его и общие узлы.").small().weak());}
                         ui.add_space(5.);
-                        if button(ui,"Скопировать приглашение").clicked(){ctx.copy_text(invite(&self.room,&self.secret));self.status="Приглашение скопировано. Передайте только друзьям.".into();}
+                        if button(ui,"Скопировать приглашение").clicked(){ctx.copy_text(self.invitation_code());self.status="Приглашение скопировано. Передайте только друзьям.".into();}
                         if button(ui,"Сохранённые сети / сохранить эту сеть").clicked(){self.page=1;}
                         ui.checkbox(&mut self.show_key,"Показать приглашение");
-                        if self.show_key {ui.label(RichText::new(invite(&self.room,&self.secret)).monospace().small());}
+                        if self.show_key {ui.label(RichText::new(self.invitation_code()).monospace().small());}
                     }
                 });
                 ui.add_space(12.);
@@ -581,7 +602,7 @@ impl eframe::App for App {
                     ui.heading("Сетевые настройки");
                     {
                         ui.add_enabled_ui(self.idle(),|ui|{
-                            ui.checkbox(&mut self.public,"Публичный узел EasyTier (поиск и резервный маршрут)");
+                            ui.checkbox(&mut self.public,"Автоматически: прямой адрес из приглашения и общие узлы");
                             if !self.public {ui.label("Свой узел (пусто — ожидать входящее соединение)");ui.text_edit_singleline(&mut self.bootstrap);}
                             ui.label("Режим производительности выбирается на главном экране.");
                             ui.checkbox(&mut self.broadcast,"Пересылать UDP broadcast с физических интерфейсов (Windows, эксперимент)");
@@ -630,12 +651,19 @@ mod tests{
             assert!(valid_room(&room));
             assert_eq!(room_title(&room),format!("{title} · 0123"));
             let secret=token();
-            assert_eq!(parse_invite(&invite(&room,&secret)),Some((room,secret)));
+            assert_eq!(parse_invite(&invite(&room,&secret,None)),Some((room,secret,None)));
         }
         let room=new_room();assert!(valid_room(&room));assert!(pirate_room_parts(&room).is_some());
         assert_eq!(room_title("pearl-legacy"),"pearl-legacy");
     }
-    #[test] fn invite_roundtrip(){let s=token();assert_eq!(parse_invite(&invite("pearl-test",&s)),Some(("pearl-test".into(),s)));assert!(parse_invite("BP1:bad room:abc").is_none());}
+    #[test] fn invite_roundtrip(){let s=token();assert_eq!(parse_invite(&invite("pearl-test",&s,None)),Some(("pearl-test".into(),s.clone(),None)));assert!(parse_invite("BP1:bad room:abc").is_none());
+        let ip="192.168.1.10".parse::<Ipv4Addr>().unwrap();
+        let code=invite("pearl-test",&s,Some(ip));
+        assert_eq!(parse_invite(&code),Some(("pearl-test".into(),s.clone(),Some(ip))));
+        for bad in ["127.0.0.1","8.8.8.8","10.77.77.7","10.126.126.1"]{assert!(parse_invite(&format!("BP2:pearl-test:{s}:{bad}:11077")).is_none());}
+        assert!(parse_invite(&format!("BP2:pearl-test:{s}:192.168.1.10:80")).is_none());
+        let peers=peer_candidates(true,"",Some(ip));assert_eq!(peers.len(),5);assert_eq!(peers[0],"tcp://192.168.1.10:11077");assert_eq!(peer_candidates(false,"tcp://192.168.1.10:11077",Some(ip)),vec!["tcp://192.168.1.10:11077"]);assert!(peer_candidates(false,"",None).is_empty());
+    }
     #[test] fn peer_parse(){let p=peers_from_table("│ 10.0.0.2 │ Friend │ 1 │ 12.5 │ 0 │ 100 │ 200 │ udp │");assert_eq!(p.len(),1);assert_eq!(p[0].ip,"10.0.0.2");assert_eq!(p[0].route,"Прямой");assert_eq!(p[0].transport,"udp");assert_eq!(p[0].loss,"0");}
     #[test] fn relay_parse(){assert_eq!(route_label("2"),"Через узел (2)");assert_eq!(route_label("-"),"Неизвестно");assert!(peers_from_table("│ 0.0.0.0 │ public │ 1 │ 1 │").is_empty());}
     #[test] fn tcp_probe_local(){let l=TcpListener::bind("127.0.0.1:0").unwrap();assert!(tcp_probe(Ipv4Addr::LOCALHOST,l.local_addr().unwrap().port()).is_ok());assert!(tcp_probe(Ipv4Addr::LOCALHOST,0).is_err());}

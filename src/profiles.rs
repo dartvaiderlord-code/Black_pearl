@@ -5,6 +5,7 @@ pub(crate) struct Network{
     pub name:String,pub room:String,pub secret:String,pub nick:String,pub bootstrap:String,
     pub public:bool,pub broadcast:bool,pub mode:Mode,pub autorecover:bool,
     #[serde(default)] pub owner:bool,
+    #[serde(default)] pub hint:Option<String>,
 }
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default)]
@@ -12,7 +13,7 @@ pub(crate) struct Settings{pub networks:Vec<Network>,pub auto:Option<usize>,pub 
 fn validate(s:&Settings)->Result<(),String>{
     if s.networks.len()>64 || s.auto.is_some_and(|i|i>=s.networks.len()){return Err("Некорректный список профилей".into());}
     for p in &s.networks{
-        if p.name.trim().is_empty() || p.name.chars().count()>64 || !valid_room(&p.room) || !valid_secret(&p.secret) || p.nick.trim().is_empty() || p.nick.len()>1024 || p.bootstrap.len()>2048 || (!p.public && !p.bootstrap.is_empty() && !p.bootstrap.starts_with("tcp://") && !p.bootstrap.starts_with("udp://")){
+        if p.hint.as_deref().is_some_and(|v|super::private_hint(v).is_none()) || p.name.trim().is_empty() || p.name.chars().count()>64 || !valid_room(&p.room) || !valid_secret(&p.secret) || p.nick.trim().is_empty() || p.nick.len()>1024 || p.bootstrap.len()>2048 || (!p.public && !p.bootstrap.is_empty() && !p.bootstrap.starts_with("tcp://") && !p.bootstrap.starts_with("udp://")){
             return Err("Некорректные данные профиля".into());
         }
     }Ok(())

@@ -150,14 +150,46 @@ jobs:
             Get-Content tun-test.err,tun-test.out -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'secret|network_identity|config' } | Select-Object -Last 40
             Remove-Item Env:ET_NETWORK_SECRET -ErrorAction SilentlyContinue
           }
+      - name: Probe shared-node discovery (no direct address)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dir = (Resolve-Path dist/engine).Path
+          $exe = Join-Path $dir 'easytier-core.exe'
+          $cli = Join-Path $dir 'easytier-cli.exe'
+          $env:ET_NETWORK_NAME = 'bp-public-ci-' + [guid]::NewGuid().ToString('N')
+          $env:ET_NETWORK_SECRET = [guid]::NewGuid().ToString('N')
+          $common = @('--no-tun','--bind-device','false','--listeners','tcp://0.0.0.0:0','udp://0.0.0.0:0','--peers','tcp://public.easytier.top:11010','--peers','udp://public.easytier.top:11010','--peers','tcp://public.easytier.cn:11010','--peers','udp://public.easytier.cn:11010','--console-log-level','warn')
+          $a = $null; $b = $null
+          try {
+            $a = Start-Process $exe -WorkingDirectory $dir -ArgumentList ($common + @('--ipv4','10.77.77.7/24','--hostname','bp-public-a','--instance-name','bp-public-a','--rpc-portal','127.0.0.1:15995')) -PassThru -RedirectStandardOutput public-a.out -RedirectStandardError public-a.err
+            $b = Start-Process $exe -WorkingDirectory $dir -ArgumentList ($common + @('--dhcp','--hostname','bp-public-b','--instance-name','bp-public-b','--rpc-portal','127.0.0.1:15996')) -PassThru -RedirectStandardOutput public-b.out -RedirectStandardError public-b.err
+            $ok = $false
+            for ($i=0; $i -lt 45; $i++) {
+              Start-Sleep -Seconds 2
+              if ($a.HasExited -or $b.HasExited) { throw 'Public discovery core exited' }
+              try {
+                $pa = @((& $cli -p 127.0.0.1:15995 -o json peer 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+                $pb = @((& $cli -p 127.0.0.1:15996 -o json peer 2>&1 | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+                if (($pa | Where-Object { $_.hostname -eq 'bp-public-b' -and $_.ipv4 -ne '0.0.0.0' -and $_.ipv4 -ne '10.77.77.7' }) -and ($pb | Where-Object { $_.ipv4 -eq '10.77.77.7' -and $_.cost -ne 'Local' })) {
+                  $ok = $true; Write-Host 'Shared node discovery and guest IPv4 succeeded'; break
+                }
+              } catch { Write-Host 'Waiting for shared-node peer JSON' }
+            }
+            if (!$ok) { throw 'Shared-node discovery timed out; public endpoint or runner network may be unavailable' }
+          } finally {
+            if ($a -and !$a.HasExited) { Stop-Process -Id $a.Id -Force }
+            if ($b -and !$b.HasExited) { Stop-Process -Id $b.Id -Force }
+            Remove-Item Env:ET_NETWORK_SECRET -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Black-Pearl-Windows-x64
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.3-alpha.${{ github.run_number }}
-          name: Black Pearl 0.5.3 alpha.${{ github.run_number }}
+          tag_name: v0.6.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.6.0 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
           fail_on_unmatched_files: true
@@ -178,7 +210,7 @@ jobs:
         if: success() && hashFiles('Black-Pearl-Setup.exe') != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.3-alpha.${{ github.run_number }}
+          tag_name: v0.6.0-alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Setup.exe
           fail_on_unmatched_files: true

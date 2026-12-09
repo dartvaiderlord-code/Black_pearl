@@ -41,7 +41,7 @@ jobs:
           cargo ndk --version
       - name: Check Java interface and manifest
         working-directory: android
-        run: gradle --no-daemon :app:compileDebugJavaWithJavac
+        run: gradle --no-daemon :app:compileDebugJavaWithJavac :app:testDebugUnitTest
       - name: Checkout exact EasyTier version
         run: |
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git upstream
@@ -87,8 +87,8 @@ jobs:
           if-no-files-found: error
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.3-android-alpha.${{ github.run_number }}
-          name: Black Pearl Android 0.5.3 alpha.${{ github.run_number }}
+          tag_name: v0.6.0-android-alpha.${{ github.run_number }}
+          name: Black Pearl Android 0.6.0 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Android-arm64.apk
           fail_on_unmatched_files: true

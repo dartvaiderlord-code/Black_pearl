@@ -50,22 +50,22 @@ public final class MainActivity extends Activity {
         super.onCreate(state);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(dp(16),dp(18),dp(16),dp(24));scroll.addView(root);setContentView(scroll);
         root.setFocusableInTouchMode(true);root.requestFocus();
-        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.5.3 ANDROID ALPHA",12,ACCENT),2);
+        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.6.0 ANDROID ALPHA",12,ACCENT),2);
         LinearLayout connection=card("");status=text("Не подключено",18,ACCENT);add(connection,status,0);room=text("Сеть не выбрана",13,MUTED);add(connection,room,8);add(connection,text("Ваш виртуальный IPv4",13,MUTED),12);
         ip=text("—",28,TEXT);ip.setTypeface(Typeface.MONOSPACE);ip.setTextIsSelectable(true);add(connection,ip,3);
         connect=button(connection,"Подключиться",true,this::toggle);
         LinearLayout network=card("Сеть");
         name=edit(network,"Имя устройства",android.os.Build.MODEL,false);name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(32)});
         create=button(network,"Создать сеть",false,()->{invite=Invitation.create();code.setText("");refresh();toast("Сеть создана. Нажмите Подключиться.");});
-        code=edit(network,"Приглашение BP1:…","",true);
-        join=button(network,"Принять приглашение",false,()->{try{Invitation incoming=Invitation.parse(code.getText().toString());if(invite==null||!invite.code().equals(incoming.code()))invite=incoming;code.setText("");refresh();toast("Приглашение принято");}catch(IllegalArgumentException e){toast(e.getMessage());}});
+        code=edit(network,"Приглашение BP1/BP2:…","",true);
+        join=button(network,"Принять приглашение",false,()->{try{Invitation incoming=Invitation.parse(code.getText().toString());if(invite==null||!invite.owner||!invite.room.equals(incoming.room)||!invite.secret.equals(incoming.secret))invite=incoming;code.setText("");custom.setChecked(false);refresh();toast(incoming.hint.isEmpty()?"Приглашение принято":"Прямой адрес хоста получен автоматически");}catch(IllegalArgumentException e){toast(e.getMessage());}});
         copy=button(network,"Копировать приглашение",false,()->{if(invite!=null){android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);ClipData clip=ClipData.newPlainText("Black Pearl invitation",invite.code());if(Build.VERSION.SDK_INT>=33){PersistableBundle meta=new PersistableBundle();meta.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(meta);}cm.setPrimaryClip(clip);toast("Передайте код только доверенным участникам");}});
         LinearLayout participants=card("Участники");peerList=text("Других участников пока нет",15,MUTED);peerList.setTextIsSelectable(true);add(participants,peerList,8);
         LinearLayout prefs=card("Настройки сети");add(prefs,text("Производительность",14,MUTED),8);
         mode=new Spinner(this);ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Максимальная скорость","Минимальная задержка","Стабильный"});mode.setAdapter(adapter);mode.setSelection(1);add(prefs,mode,4);
         custom=new CheckBox(this);custom.setText("Собственный начальный узел");custom.setTextColor(TEXT);add(prefs,custom,8);
         bootstrap=edit(prefs,"tcp://192.168.1.10:11077","",false);bootstrap.setVisibility(View.GONE);custom.setOnCheckedChangeListener((b,on)->bootstrap.setVisibility(on?View.VISIBLE:View.GONE));
-        add(prefs,text("Если компьютер в той же сети, скопируйте его начальный узел из Black Pearl и вставьте сюда. Используйте физический IP компьютера, не виртуальный.",13,MUTED),8);
+        add(prefs,text("По умолчанию используются адрес из приглашения BP2 и общие узлы TCP/UDP. Ручной начальный узел — только для диагностики или прямого подключения.",13,MUTED),8);
         add(prefs,text("Обычный интернет не перенаправляется. VPN работает в фоне, пока включена служба. Приглашения этой версии не сохраняются после завершения приложения.",13,MUTED),12);
         refresh();
     }
@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
         if(invite==null){toast("Создайте сеть или примите приглашение");return;}
         String nick=name.getText().toString().trim();if(nick.isEmpty()||nick.chars().anyMatch(Character::isISOControl)){toast("Введите корректное имя");return;}
         String peer=custom.isChecked()?bootstrap.getText().toString().trim():Invitation.PUBLIC;
-        if(!peer.isEmpty()&&!peer.matches("(tcp|udp)://[^\\s\\p{Cntrl}]+")){toast("Укажите tcp:// или udp://");return;}
+        if(!Invitation.PUBLIC.equals(peer)&&!peer.isEmpty()&&!peer.matches("(tcp|udp)://[^\\s\\p{Cntrl}]+")){toast("Укажите tcp:// или udp://");return;}
         pendingCode=invite.code();pendingNick=nick;pendingPeer=peer;pendingMode=mode.getSelectedItemPosition();pendingOwner=invite.owner;
         Intent permission=VpnService.prepare(this);if(permission!=null)startActivityForResult(permission,REQUEST_VPN);else launch();
     }

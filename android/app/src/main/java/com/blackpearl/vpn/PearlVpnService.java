@@ -41,7 +41,7 @@ public final class PearlVpnService extends VpnService {
         worker.post(()->{
             try{
                 if(cancelled.get())return;
-                Invitation parsed=Invitation.parse(code==null?"":code);Invitation invite=new Invitation(parsed.room,parsed.secret,owner);room=invite.room;
+                Invitation parsed=Invitation.parse(code==null?"":code);Invitation invite=new Invitation(parsed.room,parsed.secret,owner,parsed.hint);room=invite.room;
                 NativeBridge.start(invite.config(nick==null?"Android":nick,peer==null?Invitation.PUBLIC:peer,mode));
                 core=true;started=SystemClock.elapsedRealtime();worker.post(poll);
             }catch(RuntimeException|LinkageError e){shutdown("Не удалось запустить Rust VPN");}
@@ -68,7 +68,7 @@ public final class PearlVpnService extends VpnService {
                 JSONArray list=snap.optJSONArray("peers");peers=list==null?"[]":list.toString();ip=next;
                 if(!active){connectedAt=SystemClock.elapsedRealtime();getSystemService(NotificationManager.class).notify(1,notification("В сети · "+next));}
                 active=true;busy=false;status=list!=null&&list.length()>0?"Виртуальная сеть активна":"В сети · ожидаем участников";
-            }else if(SystemClock.elapsedRealtime()-started>120000){shutdown(hostRole?"Создатель не получил статический IPv4. Проверьте запуск ядра.":"Не найден маршрут к сети. Проверьте, что хост запущен, или задайте его физический IP:11077 как собственный начальный узел.");return;}
+            }else if(SystemClock.elapsedRealtime()-started>120000){shutdown(hostRole?"Создатель не получил статический IPv4. Проверьте запуск ядра.":"Не найден маршрут к сети за 120 с. Проверьте, что хост запущен, обе стороны обновлены и приглашение скопировано после подключения хоста.");return;}
             else if(tun!=null){shutdown("Сетевое ядро потеряло адрес");return;}
             else{status=hostRole?"Запуск интерфейса создателя…":"Ожидание маршрута к сети и DHCP…";}
             worker.postDelayed(this,3000);
