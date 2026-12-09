@@ -4,6 +4,7 @@ import org.json.JSONObject;
 final class Invitation {
     static final String PUBLIC="tcp://public.easytier.top:11010";
     static final String OWNER_IP="10.77.77.7/24";
+    static final int DIRECT_PORT=11077;
     static final String LEGACY_OWNER_IP="10.126.126.1/24";
     private static final String[][] PIRATE_NAMES={
         {"bp-treasure-island","Остров сокровищ"},
@@ -63,7 +64,7 @@ final class Invitation {
         return "instance_name = \"black-pearl-android\"\n"+
             "hostname = "+quote(nick)+"\n"+
             (owner?"dhcp = false\nipv4 = \""+ownerIp()+"\"\n":"dhcp = true\n")+
-            "listeners = [\"tcp://0.0.0.0:0\",\"udp://0.0.0.0:0\"]\n"+
+            "listeners = [\"tcp://0.0.0.0:"+(owner?DIRECT_PORT:0)+"\",\"udp://0.0.0.0:0\"]\n"+
             "[network_identity]\nnetwork_name = "+quote(room)+"\nnetwork_secret = "+quote(secret)+"\n"+
             (peer.isEmpty()?"":"[[peer]]\nuri = "+quote(peer)+"\n")+
             "[flags]\ndefault_protocol = \"udp\"\nbind_device = false\nno_tun = false\n"+
