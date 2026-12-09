@@ -8,7 +8,9 @@ import org.json.*;
 public final class PearlVpnService extends VpnService{
     static final String START="com.blackpearl.vpn.START",STOP="com.blackpearl.vpn.STOP",ACCEPT="com.blackpearl.vpn.ACCEPT";
     static volatile boolean running=false,owner=false;
-    static volatile String status="Отключено",ip="—",title="",invite="",peers="";
+    static volatile String status="Отключено",ip="—",title="",invite="",peers="",feedback="";
+    static volatile boolean feedbackError=false;
+    static volatile int feedbackVersion=0;
     private HandlerThread thread;private Handler worker;private ParcelFileDescriptor tun;private boolean started=false,stopping=false;private long nextSnapshot=0;
     @Override public void onCreate(){
         super.onCreate();thread=new HandlerThread("Black Pearl Rust");thread.start();worker=new Handler(thread.getLooper());
@@ -21,9 +23,9 @@ public final class PearlVpnService extends VpnService{
     }
     @Override public int onStartCommand(Intent i,int flags,int id){
         if(i==null||STOP.equals(i.getAction())){worker.post(()->shutdown("Отключено"));return START_NOT_STICKY;}
-        if(ACCEPT.equals(i.getAction())){if(running&&owner){String a=i.getStringExtra("code");worker.post(()->{if(started&&!stopping)try{NativeBridge.accept(a);status="Клиент принят · UDP hole punching";}catch(RuntimeException e){status="Не удалось принять клиента: "+e.getMessage();}});}return START_NOT_STICKY;}
+        if(ACCEPT.equals(i.getAction())){if(running&&owner){String a=i.getStringExtra("code");worker.post(()->{if(started&&!stopping)try{int accepted=NativeBridge.accept(a);feedback="Участник добавлен · 10.77.77."+accepted;feedbackError=false;feedbackVersion++;}catch(RuntimeException e){feedback="Не удалось принять ответ: "+e.getMessage();feedbackError=true;feedbackVersion++;}});}return START_NOT_STICKY;}
         if(!START.equals(i.getAction())||running)return START_NOT_STICKY;
-        String code=i.getStringExtra("code"),stun=i.getStringExtra("stun");owner=code==null||code.isEmpty();running=true;status="Запуск ядра…";
+        String code=i.getStringExtra("code"),stun=i.getStringExtra("stun");owner=code==null||code.isEmpty();running=true;feedback="";feedbackError=false;status="Запуск ядра…";
         try{startForeground(1,notification(status));}catch(RuntimeException e){running=false;status="Не удалось запустить службу";stopSelf();return START_NOT_STICKY;}
         worker.post(()->{try{NativeBridge.start(code==null?"":code,stun==null?"":stun);started=true;worker.post(poll);}catch(RuntimeException|LinkageError e){shutdown("Ошибка ядра: "+e.getMessage());}});return START_NOT_STICKY;
     }
@@ -53,7 +55,7 @@ public final class PearlVpnService extends VpnService{
         if(stopping)return;stopping=true;worker.removeCallbacks(poll);
         if(started)try{NativeBridge.stop();}catch(RuntimeException|LinkageError ignored){}started=false;
         if(tun!=null){try{tun.close();}catch(Exception ignored){}tun=null;}
-        invite="";title="";peers="";ip="—";status=msg;running=false;stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();thread.quitSafely();
+        invite="";title="";peers="";ip="—";feedback="";feedbackError=false;status=msg;running=false;stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();thread.quitSafely();
     }
     @Override public void onRevoke(){worker.post(()->shutdown("VPN разрешение отозвано"));super.onRevoke();}
     @Override public void onDestroy(){if(worker!=null)worker.post(()->shutdown("Отключено"));super.onDestroy();}

@@ -1,4 +1,4 @@
-name: Black Pearl 0.7 Windows and Android release
+name: Black Pearl Windows and Android release
 on:
   push:
     branches: [main]
@@ -118,11 +118,11 @@ jobs:
           path: release
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.7.1-alpha.${{ github.run_number }}
-          name: Black Pearl 0.7.1 — Direct Mesh alpha.${{ github.run_number }}
+          tag_name: v0.8.0-alpha.${{ github.run_number }}
+          name: Black Pearl 0.8.0 — Direct Mesh alpha.${{ github.run_number }}
           prerelease: true
           files: |
             release/Black-Pearl-Windows-x64.zip
             release/Black-Pearl-Android-arm64.apk
           fail_on_unmatched_files: true
-          body: Main native Rust VPN. Double invitations host/client, direct encrypted UDP and host-only synchronization, Windows WinTun and Android VPNService. Local tests and Windows adapter smoke required. Android runtime and actual two-NAT connectivity still need device testing. Use matching versions. Windows Start.cmd as administrator; Android debug signature may require reinstall.
+          body: User-friendly interface update for the main native Rust VPN. Double invitations host/client, direct encrypted UDP and host-only synchronization, Windows WinTun and Android VPNService. Local tests and Windows adapter smoke required. Android runtime and actual two-NAT connectivity still need device testing. Use matching versions. Windows Start.cmd as administrator; Android debug signature may require reinstall.

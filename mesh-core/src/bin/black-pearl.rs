@@ -98,7 +98,7 @@ mod win {
         Ok(())
     }
     enum Cmd{Accept(String),Stop}
-    enum Event{Ready(String,String,String),Status(String,String),Error(String)}
+    enum Event{Ready(String,String,String),Status(String,String),Accepted(u8),Rejected(String),Error(String)}
     fn worker(code:String,stun:String,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Event>)->Result<()>{
         let (mut mesh,note)=create_session(&code,&stun)?;
         let _=tx.send(Event::Ready(mesh.invitation().encode()?,mesh.invitation().title(),note));
@@ -107,7 +107,7 @@ mod win {
         loop{
             for _ in 0..16{match rx.try_recv(){
                 Ok(Cmd::Stop)|Err(mpsc::TryRecvError::Disconnected)=>return Ok(()),
-                Ok(Cmd::Accept(code))=>{match Invitation::parse(&code).and_then(|i|mesh.accept(&i)){Ok(_)=>{},Err(e)=>{let _=tx.send(Event::Error(e.to_string()));}}},
+                Ok(Cmd::Accept(code))=>{match Invitation::parse(&code).and_then(|i|mesh.accept(&i)){Ok(ip)=>{let _=tx.send(Event::Accepted(ip));},Err(e)=>{let _=tx.send(Event::Rejected(e.to_string()));}}},
                 Err(mpsc::TryRecvError::Empty)=>break,
             }}
             if tun.is_none(){if let Some(ip)=mesh.ip(){tun=Some(adapter(ip)?);}}
@@ -121,19 +121,151 @@ mod win {
             std::thread::sleep(Duration::from_millis(if tun.is_some(){2}else{20}));
         }
     }
+    const ACCENT:egui::Color32=egui::Color32::from_rgb(137,216,198);
+    const DARK:egui::Color32=egui::Color32::from_rgb(18,23,30);
+    fn accent(ui:&egui::Ui)->egui::Color32{if ui.visuals().dark_mode{ACCENT}else{egui::Color32::from_rgb(14,113,95)}}
+    fn panel(ui:&mut egui::Ui,content:impl FnOnce(&mut egui::Ui)){
+        let fill=if ui.visuals().dark_mode{egui::Color32::from_rgb(28,35,44)}else{egui::Color32::WHITE};
+        egui::Frame::new().fill(fill).corner_radius(14).inner_margin(egui::Margin::same(16)).show(ui,|ui|{
+            ui.set_width(ui.available_width());content(ui);
+        });
+    }
+    fn action(ui:&mut egui::Ui,label:&str,primary:bool,enabled:bool)->bool{
+        let b=if primary{egui::Button::new(RichText::new(label).strong().color(DARK)).fill(ACCENT)}else{egui::Button::new(label)};
+        let width=ui.available_width().max(1.);
+        ui.add_enabled(enabled,b.min_size(egui::vec2(width,38.))).clicked()
+    }
+    fn caption(ui:&mut egui::Ui,s:&str){ui.label(RichText::new(s).small().weak());}
+    fn heading(ui:&mut egui::Ui,s:&str){ui.label(RichText::new(s).size(19.).strong());}
+    fn set_theme(ctx:&egui::Context,light:bool){
+        let mut v=if light{egui::Visuals::light()}else{egui::Visuals::dark()};
+        v.panel_fill=if light{egui::Color32::from_rgb(238,242,242)}else{DARK};
+        v.selection.bg_fill=egui::Color32::from_rgb(38,111,100);
+        if !light{v.widgets.inactive.bg_fill=egui::Color32::from_rgb(43,53,64);v.widgets.hovered.bg_fill=egui::Color32::from_rgb(56,69,81);}
+        ctx.set_visuals(v);
+        ctx.style_mut(|s|{s.spacing.item_spacing=egui::vec2(9.,9.);s.spacing.button_padding=egui::vec2(12.,7.);});
+    }
     #[derive(Default)]
-    struct App{input:String,invite:String,stun:String,title:String,status:String,ip:String,peers:String,host:bool,tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Event>>,worker:Option<std::thread::JoinHandle<()>>}
+    struct App{
+        input:String,invite:String,stun:String,title:String,status:String,ip:String,peers:String,
+        host:bool,join:bool,settings:bool,light:bool,stun_on:bool,feedback:String,feedback_error:bool,accepting:bool,
+        copied:bool,tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Event>>,worker:Option<std::thread::JoinHandle<()>>
+    }
     impl App{
         fn start(&mut self,host:bool){
-            if !elevated(){self.status="Запустите Start.cmd от администратора".into();return;}
+            self.feedback.clear();self.feedback_error=false;
+            if !elevated(){self.feedback="Запустите Start.cmd от администратора".into();self.feedback_error=true;return;}
             let code=if host{String::new()}else{self.input.trim().to_owned()};
-            if !host&&code.is_empty(){self.status="Вставьте приглашение хоста".into();return;}
-            let stun=self.stun.trim().to_owned();
+            if !host{
+                match Invitation::parse(&code){Ok(i) if i.is_host()=>{},_=>{self.feedback="Вставьте действующее приглашение создателя сети (BPM1).".into();self.feedback_error=true;return;}}
+            }
+            let stun=if self.stun_on{self.stun.trim().to_owned()}else{String::new()};
+            if self.stun_on&&stun.is_empty(){self.feedback="Укажите адрес STUN или отключите эту настройку.".into();self.feedback_error=true;return;}
             let (cmd_tx,cmd_rx)=mpsc::channel();let (event_tx,event_rx)=mpsc::channel();
-            self.tx=Some(cmd_tx);self.rx=Some(event_rx);self.host=host;self.invite.clear();self.input.clear();self.status="Запуск сетевого ядра…".into();
+            self.tx=Some(cmd_tx);self.rx=Some(event_rx);self.host=host;self.invite.clear();self.input.clear();self.status="Подготовка сети…".into();self.copied=false;self.accepting=false;self.settings=false;
             self.worker=Some(std::thread::spawn(move||{let e=worker(code,stun,cmd_rx,event_tx.clone());if let Err(e)=e{let _=event_tx.send(Event::Error(e.to_string()));}}));
         }
-        fn stop(&mut self){if let Some(tx)=self.tx.take(){let _=tx.send(Cmd::Stop);}self.rx=None;self.invite.clear();self.peers.clear();self.ip.clear();self.title.clear();self.status="Отключено".into();}
+        fn stop(&mut self){if let Some(tx)=self.tx.take(){let _=tx.send(Cmd::Stop);}self.rx=None;self.invite.clear();self.peers.clear();self.ip.clear();self.title.clear();self.status="Отключено".into();self.feedback.clear();self.input.clear();self.copied=false;self.accepting=false;}
+        fn feedback(&self,ui:&mut egui::Ui){
+            if !self.feedback.is_empty(){let color=if self.feedback_error{ui.visuals().error_fg_color}else{accent(ui)};ui.label(RichText::new(&self.feedback).color(color));}
+        }
+        fn settings_ui(&mut self,ui:&mut egui::Ui){
+            panel(ui,|ui|{
+                heading(ui,"Настройки");
+                ui.checkbox(&mut self.light,"Светлая тема");
+                ui.add_space(4.);
+                ui.label(RichText::new("Подключение через интернет").strong());
+                ui.add_enabled_ui(self.worker.is_none(),|ui|{
+                    if ui.checkbox(&mut self.stun_on,"Определять внешний адрес (STUN)").changed()&&self.stun_on&&self.stun.is_empty(){self.stun="stun.l.google.com:19302".into();}
+                    if self.stun_on{
+                        ui.add(egui::TextEdit::singleline(&mut self.stun).hint_text("host:port").desired_width(f32::INFINITY));
+                        caption(ui,"Служба узнаёт внешний адрес. VPN-трафик через неё не передаётся.");
+                    }else{caption(ui,"Внешние службы отключены. Доступность адресов зависит от сети.");}
+                });
+                if self.worker.is_some(){caption(ui,"Сетевые параметры доступны после отключения.");}
+                ui.separator();caption(ui,"Black Pearl 0.8.0 · IPv4 / прямой UDP · без ретрансляторов");
+            });
+        }
+        fn setup_ui(&mut self,ui:&mut egui::Ui){
+            panel(ui,|ui|{
+                heading(ui,"С чего начнём?");
+                caption(ui,"Создайте приватную сеть для друзей или войдите по приглашению.");
+                ui.add_space(5.);
+                if action(ui,"Создать сеть",true,true){self.start(true);}
+                if action(ui,if self.join{"Скрыть приглашение"}else{"Присоединиться к сети"},false,true){self.join=!self.join;self.feedback.clear();}
+                if self.join{
+                    ui.add_space(5.);ui.label(RichText::new("Приглашение от создателя").strong());
+                    ui.add(egui::TextEdit::multiline(&mut self.input).hint_text("Вставьте код BPM1…").desired_rows(3).desired_width(f32::INFINITY));
+                    caption(ui,"Ctrl+V — вставить код, полученный от друга.");
+                    if action(ui,"Принять приглашение",true,!self.input.trim().is_empty()){self.start(false);}
+                }
+                self.feedback(ui);
+            });
+            ui.add_space(5.);
+            caption(ui,if self.stun_on{"Внешний адрес: STUN включён. Изменить можно в настройках."}else{"Для подключения через интернет может потребоваться STUN. Откройте настройки."});
+        }
+        fn active_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+            let connected=self.ip.parse::<Ipv4Addr>().is_ok();
+            let total=self.peers.lines().filter(|s|!s.is_empty()).count();
+            let direct=self.peers.lines().filter(|s|s.contains("Прямой UDP")).count();
+            panel(ui,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    let color=if connected{accent(ui)}else{ui.visuals().warn_fg_color};
+                    ui.label(RichText::new(if connected{"●  Сеть активна"}else{"●  Подключение"}).color(color).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{caption(ui,if self.host{"Создатель"}else{"Участник"});});
+                });
+                heading(ui,if self.title.is_empty(){"Подготовка сети"}else{&self.title});
+                caption(ui,"Ваш виртуальный IP");
+                ui.horizontal(|ui|{
+                    ui.label(RichText::new(if connected{&self.ip}else{"—"}).size(27.).monospace().strong());
+                    if connected&&ui.small_button("Копировать").clicked(){ctx.copy_text(self.ip.clone());self.feedback="IP скопирован".into();self.feedback_error=false;}
+                });
+                ui.label(RichText::new(format!("Прямые соединения: {direct} из {total}")).color(accent(ui)));
+            });
+            ui.add_space(6.);
+            panel(ui,|ui|{
+                heading(ui,if self.host{"Добавить участника"}else{"Завершить подключение"});
+                if self.host{
+                    ui.label(RichText::new("1. Отправьте приглашение").strong());
+                    caption(ui,"Другу нужно открыть «Присоединиться к сети».");
+                    if action(ui,if self.copied{"Приглашение скопировано"}else{"Скопировать приглашение"},true,!self.invite.is_empty()){ctx.copy_text(self.invite.clone());self.copied=true;}
+                    ui.add_space(5.);
+                    ui.label(RichText::new("2. Примите ответ друга").strong());
+                    caption(ui,"Друг скопирует ответное приглашение и пришлёт вам.");
+                    ui.add_enabled_ui(!self.accepting,|ui|{
+                        ui.add(egui::TextEdit::multiline(&mut self.input).hint_text("Ответное приглашение BPM1…").desired_rows(3).desired_width(f32::INFINITY));
+                    });
+                    if action(ui,if self.accepting{"Принимаем…"}else{"Добавить участника"},false,!self.accepting&&!self.input.trim().is_empty()){
+                        if let Some(tx)=&self.tx{if tx.send(Cmd::Accept(self.input.trim().to_owned())).is_ok(){self.accepting=true;self.feedback.clear();}}
+                    }
+                }else{
+                    ui.label(RichText::new("1. Отправьте ответ создателю").strong());
+                    if action(ui,if self.copied{"Ответ скопирован"}else{"Скопировать ответ"},true,!self.invite.is_empty()){ctx.copy_text(self.invite.clone());self.copied=true;}
+                    ui.label(RichText::new(if connected{"2. Подключение принято"}else{"2. Ожидаем, пока создатель примет ответ"}).strong());
+                    caption(ui,if connected{"Другие участники появятся автоматически."}else{"Оставьте приложение открытым. Не нужно обмениваться приглашениями с остальными участниками."});
+                }
+                self.feedback(ui);
+            });
+            ui.add_space(6.);
+            panel(ui,|ui|{
+                heading(ui,"Участники");
+                if total==0{caption(ui,"Пока никого нет. Отправьте приглашение другу.");}
+                for (i,line) in self.peers.lines().enumerate(){
+                    if i>0{ui.separator();}
+                    let (ip,state)=line.split_once(" · ").unwrap_or((line,""));
+                    let ok=state=="Прямой UDP";
+                    ui.horizontal(|ui|{
+                        let c=if ok{accent(ui)}else{ui.visuals().warn_fg_color};
+                        ui.label(RichText::new("●").color(c));
+                        ui.vertical(|ui|{ui.label(RichText::new(ip).monospace().strong());caption(ui,if ok{"Прямое соединение"}else{"Устанавливаем соединение…"});});
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.small_button("Копировать IP").clicked(){ctx.copy_text(ip.to_owned());}});
+                    });
+                }
+            });
+            ui.add_space(6.);
+            if action(ui,"Отключиться",false,true){self.stop();}
+            if !self.status.is_empty(){caption(ui,&self.status);}
+        }
     }
     impl Drop for App{fn drop(&mut self){self.stop();if let Some(w)=self.worker.take(){let _=w.join();}}}
     impl eframe::App for App{
@@ -141,35 +273,34 @@ mod win {
             if let Some(rx)=&self.rx{while let Ok(e)=rx.try_recv(){match e{
                 Event::Ready(code,title,note)=>{self.invite=code;self.title=title;self.status=note;},
                 Event::Status(ip,peers)=>{self.ip=ip;self.peers=peers;},
-                Event::Error(e)=>self.status=e,
+                Event::Accepted(ip)=>{self.input.clear();self.accepting=false;self.feedback=format!("Участник добавлен · 10.77.77.{ip}");self.feedback_error=false;},
+                Event::Rejected(e)=>{self.accepting=false;self.feedback=format!("Не удалось принять ответ: {e}");self.feedback_error=true;},
+                Event::Error(e)=>{self.feedback=e;self.feedback_error=true;},
             }}}
-            if self.worker.as_ref().is_some_and(|w|w.is_finished()){if let Some(w)=self.worker.take(){let _=w.join();}self.tx=None;self.rx=None;self.invite.clear();self.ip.clear();self.peers.clear();}
-            ctx.request_repaint_after(Duration::from_millis(100));
-            egui::CentralPanel::default().show(ctx,|ui|egui::ScrollArea::vertical().show(ui,|ui|{
-                ui.heading("Чёрная жемчужина");ui.label(RichText::new("0.7.1 · DIRECT MESH").color(egui::Color32::from_rgb(132,215,191)));ui.separator();
-                ui.heading(if self.title.is_empty(){"Сеть не выбрана"}else{&self.title});ui.label(&self.status);
-                ui.label(RichText::new(if self.ip.is_empty(){"—"}else{&self.ip}).size(25.0).monospace());
-                if self.tx.is_none()&&self.worker.is_none(){
-                    ui.label("STUN (необязательно, host:port)");ui.text_edit_singleline(&mut self.stun);
-                    ui.label("Для связи через интернет можно указать stun.l.google.com:19302. Без STUN — только известные адреса.");
-                    if ui.button("Создать сеть").clicked(){self.start(true);}
-                    ui.label("Приглашение хоста");ui.add(egui::TextEdit::multiline(&mut self.input).desired_rows(3).desired_width(f32::INFINITY));
-                    if ui.button("Присоединиться").clicked(){self.start(false);}
-                }else if self.tx.is_some(){
-                    if !self.invite.is_empty(){
-                        ui.label(if self.host{"Отправьте приглашение клиенту"}else{"Отправьте ответное приглашение хосту"});
-                        if ui.button("Скопировать приглашение").clicked(){ctx.copy_text(self.invite.clone());}
-                    }
-                    if self.host{
-                        ui.label("Ответное приглашение клиента");
-                        ui.add(egui::TextEdit::multiline(&mut self.input).desired_rows(3).desired_width(f32::INFINITY));
-                        if ui.button("Принять клиента").clicked(){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Accept(std::mem::take(&mut self.input)));}}
-                    }
-                    ui.separator();ui.heading("Участники");ui.label(if self.peers.is_empty(){"Ожидаем участников"}else{&self.peers});
-                    if ui.button("Отключиться").clicked(){self.stop();}
-                }else{ui.label("Остановка…");}
-                ui.separator();ui.small("Только прямой UDP. Хост синхронизирует клиентов. Обычный интернет не маршрутизируется через VPN.");
-            }));
+            if self.worker.as_ref().is_some_and(|w|w.is_finished()){
+                if let Some(w)=self.worker.take(){let _=w.join();}
+                self.tx=None;self.rx=None;self.invite.clear();self.ip.clear();self.peers.clear();self.title.clear();self.accepting=false;
+            }
+            if self.worker.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+            let light=self.light;
+            egui::CentralPanel::default().show(ctx,|ui|{
+                ui.add_space(4.);
+                ui.horizontal(|ui|{
+                    ui.vertical(|ui|{
+                        ui.label(RichText::new("Чёрная жемчужина").size(24.).strong());
+                        ui.label(RichText::new("DIRECT MESH").size(10.).color(accent(ui)));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button(if self.settings{"Закрыть"}else{"Настройки"}).clicked(){self.settings=!self.settings;}});
+                });
+                ui.add_space(8.);
+                egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
+                    if self.settings{self.settings_ui(ui);ui.add_space(8.);}
+                    if self.tx.is_some(){self.active_ui(ui,ctx);}
+                    else if self.worker.is_some(){panel(ui,|ui|{ui.spinner();ui.label("Отключаем сеть…");});}
+                    else{self.setup_ui(ui);}
+                });
+            });
+            if self.light!=light{set_theme(ctx,self.light);}
         }
     }
     pub fn main()->eframe::Result<()>{
@@ -189,7 +320,7 @@ mod win {
             if std::fs::write(path,report).is_err(){std::process::exit(2);}
             std::process::exit(code);
         }
-        eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([560.,690.]),..Default::default()},Box::new(|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(App::default()))}))
+        eframe::run_native("Чёрная жемчужина",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([550.,730.]).with_min_inner_size([400.,480.]),..Default::default()},Box::new(|cc|{set_theme(&cc.egui_ctx,false);Ok(Box::new(App::default()))}))
     }
 }
 #[cfg(windows)]
