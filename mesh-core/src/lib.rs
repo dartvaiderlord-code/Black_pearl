@@ -1,6 +1,5 @@
 //! Native direct mesh transport prototype. No public rendezvous or packet relay.
 use anyhow::{anyhow, ensure, Result};
-use base64::{engine::general_purpose::STANDARD,Engine};
 use chacha20poly1305::{aead::{Aead, Payload}, KeyInit, XChaCha20Poly1305, XNonce};
 use rand::{rngs::OsRng,RngCore};
 use serde::{Deserialize,Serialize};
@@ -14,7 +13,8 @@ pub const HOST_IP:u8=7;
 const MAX_CLIENTS:usize=8;
 const MAX_CANDIDATES:usize=8;
 const MAX_PACKET:usize=1400;
-const MAX_DATA:usize=700;
+pub const MTU:usize=1280;
+const MAX_DATA:usize=MTU;
 const MAGIC:&[u8;4]=b"BPM1";
 const HEADER:usize=4+32+8;
 const PROBE_INTERVAL:Duration=Duration::from_millis(350);
@@ -43,6 +43,10 @@ impl Invitation {
         Ok(())
     }
     pub fn is_host(&self)->bool{self.key==self.host}
+    pub fn title(&self)->String{
+        const NAMES:&[&str]=&["Остров сокровищ","Остров свободы","Трактир Джека","Трюм с ромом","Пиратский драккар","Бухта черепов","Чёрные паруса","Тортуга","Каюта капитана","Золотой якорь","Семь морей","Корабль-призрак","Логово кракена","Остров штормов"];
+        format!("{} · {:02X}{:02X}",NAMES[self.room[0] as usize%NAMES.len()],self.room[1],self.room[2])
+    }
 }
 fn valid_addr(a:SocketAddr)->bool {
     a.port()!=0 && !a.ip().is_unspecified() && !a.ip().is_multicast() &&
@@ -66,12 +70,13 @@ enum Message {
     Ack([u8;16]),
     Assign(u8),
     Introduce{key:Id,ip:u8,candidates:Vec<SocketAddr>},
-    Data(String),
+    #[serde(skip)]
+    Data(Vec<u8>),
 }
 struct Peer {
     tx:[u8;32],rx:[u8;32],
     candidates:Vec<SocketAddr>,ip:u8,
-    high:u64,challenge:[u8;16],
+    high:u64,window:u128,challenge:[u8;16],
     endpoint:Option<SocketAddr>,confirmed:Option<Instant>,
     next:Instant,
 }
@@ -86,7 +91,7 @@ pub struct Mesh{
     socket:UdpSocket,dual:bool,
     secret:StaticSecret,invite:Invitation,
     peers:BTreeMap<Id,Peer>,seq:u64,
-    assigned:Option<u8>,next_sync:Instant,
+    assigned:Option<u8>,next_sync:Instant,stun_servers:Vec<SocketAddr>,next_stun:Instant,
 }
 impl Mesh {
     pub fn host(bind_addr:SocketAddr)->Result<Self>{
@@ -110,7 +115,7 @@ impl Mesh {
         else {
             for iface in if_addrs::get_if_addrs()?{
                 let a=SocketAddr::new(iface.ip(),local.port());
-                if !a.ip().is_loopback() && valid_addr(a) && (dual||a.is_ipv4()) && !candidates.contains(&a){candidates.push(a);}
+                if !a.ip().is_loopback() && !matches!(a.ip(),IpAddr::V4(v) if v.octets()[..3]==[10,77,77]) && valid_addr(a) && (dual||a.is_ipv4()) && !candidates.contains(&a){candidates.push(a);}
             }
         }
         candidates.sort_by_key(|a|if a.is_ipv6(){0}else{1});
@@ -118,7 +123,7 @@ impl Mesh {
         ensure!(!candidates.is_empty(),"No local candidate");
         socket.set_nonblocking(true)?;
         let (room,host)=host.map(|h|(h.room,h.host)).unwrap_or_else(||(random(),key));
-        Ok(Self{socket,dual,secret,invite:Invitation{version:1,room,host,key,candidates},peers:BTreeMap::new(),seq:0,assigned:None,next_sync:Instant::now()})
+        Ok(Self{socket,dual,secret,invite:Invitation{version:1,room,host,key,candidates},peers:BTreeMap::new(),seq:0,assigned:None,next_sync:Instant::now(),stun_servers:Vec::new(),next_stun:Instant::now()+Duration::from_secs(12)})
     }
     pub fn invitation(&self)->&Invitation{&self.invite}
     pub fn local_addr(&self)->Result<SocketAddr>{Ok(self.socket.local_addr()?)}
@@ -132,12 +137,13 @@ impl Mesh {
         if valid_addr(addr) && !self.invite.candidates.contains(&addr){
             self.invite.candidates.insert(0,addr);self.invite.candidates.truncate(MAX_CANDIDATES);
         }
+        if !self.stun_servers.contains(&server)&&self.stun_servers.len()<4{self.stun_servers.push(server);}
         Ok(addr)
     }
     pub fn accept(&mut self,answer:&Invitation)->Result<u8>{
         answer.validate()?;
         ensure!(self.invite.is_host() && !answer.is_host() && answer.room==self.invite.room && answer.host==self.invite.key,"Not a response for this host");
-        if let Some(p)=self.peers.get(&answer.key){return Ok(p.ip);}
+        if let Some(p)=self.peers.get(&answer.key){let ip=p.ip;self.add_peer(answer.key,ip,&answer.candidates)?;return Ok(ip);}
         ensure!(self.peers.len()<MAX_CLIENTS,"Mesh full");
         let ip=(1..=254).find(|v|*v!=HOST_IP && !self.peers.values().any(|p|p.ip==*v)).ok_or_else(||anyhow!("No free IP"))?;
         self.add_peer(answer.key,ip,&answer.candidates)?;Ok(ip)
@@ -161,7 +167,7 @@ impl Mesh {
             material.extend_from_slice(&to);
             blake3::derive_key("Black Pearl BPM1 directional AEAD 2026",&material)
         };
-        self.peers.insert(key,Peer{tx:derive(self.invite.key,key),rx:derive(key,self.invite.key),candidates:candidates.to_vec(),ip,high:0,challenge:random(),endpoint:None,confirmed:None,next:Instant::now()});
+        self.peers.insert(key,Peer{tx:derive(self.invite.key,key),rx:derive(key,self.invite.key),candidates:candidates.to_vec(),ip,high:0,window:0,challenge:random(),endpoint:None,confirmed:None,next:Instant::now()});
         Ok(())
     }
     fn wire_addr(&self,a:SocketAddr)->SocketAddr{
@@ -172,7 +178,10 @@ impl Mesh {
         self.seq=self.seq.checked_add(1).ok_or_else(||anyhow!("Sequence exhausted"))?;
         let mut header=Vec::with_capacity(HEADER);
         header.extend_from_slice(MAGIC);header.extend_from_slice(&self.invite.key);header.extend_from_slice(&self.seq.to_be_bytes());
-        let payload=serde_json::to_vec(msg)?;
+        let payload=match msg{
+            Message::Data(data)=>{ensure!(data.len()<=MAX_DATA,"MTU exceeded");let mut v=Vec::with_capacity(data.len()+1);v.push(1);v.extend_from_slice(data);v},
+            _=>{let mut v=vec![0];v.extend_from_slice(&serde_json::to_vec(msg)?);v}
+        };
         ensure!(HEADER+payload.len()+16<=MAX_PACKET,"Packet too large");
         let mut nonce=[0u8;24];nonce[16..].copy_from_slice(&self.seq.to_be_bytes());
         let cipher=XChaCha20Poly1305::new((&p.tx).into());
@@ -191,16 +200,21 @@ impl Mesh {
         let key:Id=packet[4..36].try_into().ok()?;
         let seq=u64::from_be_bytes(packet[36..44].try_into().ok()?);
         let p=self.peers.get_mut(&key)?;
-        if seq<=p.high{return None;}
+        if seq==0 || (seq<=p.high && (p.high-seq>=128 || p.window&(1u128<<(p.high-seq))!=0)){return None;}
         let mut nonce=[0;24];nonce[16..].copy_from_slice(&seq.to_be_bytes());
         let plain=XChaCha20Poly1305::new((&p.rx).into()).decrypt(XNonce::from_slice(&nonce),Payload{msg:&packet[HEADER..],aad:&packet[..HEADER]}).ok()?;
-        let msg=serde_json::from_slice(&plain).ok()?;
-        p.high=seq;Some((key,msg))
+        let msg=match plain.first()?{0=>serde_json::from_slice(&plain[1..]).ok()?,1 if plain.len()<=MAX_DATA+1=>Message::Data(plain[1..].to_vec()),_=>return None};
+        if seq>p.high{let gap=seq-p.high;p.window=if gap>=128{1}else{(p.window<<gap)|1};p.high=seq;}else{p.window|=1u128<<(p.high-seq);}
+        Some((key,msg))
     }
     /// Poll one bounded batch and schedule simultaneous probes, keepalives and host introductions.
     /// Call at least every 50 ms while connected.
     pub fn poll(&mut self)->Result<Vec<Datagram>>{
         let now=Instant::now();
+        if now>=self.next_stun{
+            self.next_stun=now+Duration::from_secs(12);
+            for a in &self.stun_servers{let mut msg=[0u8;20];msg[..2].copy_from_slice(&0x0011u16.to_be_bytes());msg[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());OsRng.fill_bytes(&mut msg[8..]);let _=self.socket.send_to(&msg,self.wire_addr(*a));}
+        }
         let mut data=Vec::new();let mut buf=[0u8;MAX_PACKET+1];
         for _ in 0..128{
             let (n,from)=match self.socket.recv_from(&mut buf){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>break,Err(e)=>return Err(e.into())};
@@ -227,7 +241,7 @@ impl Mesh {
                 }
                 Message::Data(payload)=>{
                     let p=&self.peers[&key];
-                    if p.live(now)&&p.endpoint==Some(from){if let Ok(payload)=STANDARD.decode(payload){if payload.len()<=MAX_DATA{data.push(Datagram{from:p.ip,payload});}}}
+                    if p.live(now)&&p.endpoint==Some(from)&&payload.len()<=MAX_DATA{data.push(Datagram{from:p.ip,payload});}
                 }
             }
         }
@@ -258,6 +272,15 @@ impl Mesh {
         }
         Ok(data)
     }
+    pub fn send_ip(&mut self,packet:&[u8])->Result<()>{
+        let own=self.assigned.ok_or_else(||anyhow!("IPv4 not assigned"))?;
+        let (src,dst)=ip_octets(packet).ok_or_else(||anyhow!("Not a supported IPv4 packet"))?;
+        ensure!(src==own && dst!=own,"Unexpected virtual source/destination");
+        self.send(dst,packet)
+    }
+    pub fn incoming_ip(&self,d:&Datagram)->bool{
+        self.assigned.is_some_and(|own|ip_octets(&d.payload)==Some((d.from,own)))
+    }
     pub fn peers(&self)->Vec<PeerStatus>{
         let now=Instant::now();
         self.peers.values().map(|p|PeerStatus{ip:p.ip,direct:p.live(now),endpoint:p.endpoint}).collect()
@@ -268,9 +291,30 @@ impl Mesh {
         ensure!(payload.len()<=MAX_DATA,"Payload exceeds prototype limit");
         let (key,p)=self.peers.iter().find(|(_,p)|p.ip==ip&&p.live(Instant::now())).ok_or_else(||anyhow!("No direct route"))?;
         let (key,endpoint)=(*key,p.endpoint.unwrap());
-        self.emit(key,&Message::Data(STANDARD.encode(payload)),&[endpoint])
+        self.emit(key,&Message::Data(payload.to_vec()),&[endpoint])
     }
 }
+fn ip_octets(p:&[u8])->Option<(u8,u8)>{
+    if p.len()<20||p.len()>MTU||p[0]>>4!=4||usize::from(p[0]&15)*4<20||usize::from(p[0]&15)*4>p.len()||usize::from(u16::from_be_bytes([p[2],p[3]]))!=p.len(){return None;}
+    if p[12..15]!=[10,77,77]||p[16..19]!=[10,77,77]||!(1..=254).contains(&p[15])||!(1..=254).contains(&p[19]){return None;}
+    Some((p[15],p[19]))
+}
+/// Resolve only an explicitly supplied STUN address; no default external service.
+pub fn create_session(host_code:&str,stun:&str)->Result<(Mesh,String)>{
+    use std::net::ToSocketAddrs;
+    let bind="[::]:0".parse()?;
+    let mut mesh=if host_code.trim().is_empty(){Mesh::host(bind)?}else{Mesh::client(bind,&Invitation::parse(host_code)?)?};
+    let mut note=String::from("STUN отключён");
+    if !stun.trim().is_empty(){
+        note=String::from("STUN не ответил; локальные адреса сохранены");
+        if let Ok(addrs)=stun.trim().to_socket_addrs(){
+            for a in addrs.take(4){if let Ok(mapped)=mesh.gather_stun(a){note=format!("STUN: {mapped}");break;}}
+        }
+    }
+    Ok((mesh,note))
+}
+#[cfg(target_os="android")]
+mod android;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +359,19 @@ mod tests {
         let mut forged=packet.clone();*forged.last_mut().unwrap()^=1;
         assert!(h.open(&forged).is_none());
         assert!(h.open(&packet).is_some());assert!(h.open(&packet).is_none());
+    }
+    #[test]
+    fn ipv4_packet_and_reordering(){
+        let mut h=Mesh::host(bind_loopback()).unwrap();
+        let mut c=Mesh::client(bind_loopback(),h.invitation()).unwrap();
+        let ip=h.accept(c.invitation()).unwrap();
+        let mut packet=vec![0u8;MTU];packet[0]=0x45;packet[2..4].copy_from_slice(&(MTU as u16).to_be_bytes());packet[12..16].copy_from_slice(&[10,77,77,ip]);packet[16..20].copy_from_slice(&[10,77,77,HOST_IP]);
+        assert_eq!(ip_octets(&packet),Some((ip,HOST_IP)));
+        let a=c.seal(h.invite.key,&Message::Data(packet.clone())).unwrap();
+        let b=c.seal(h.invite.key,&Message::Data(packet.clone())).unwrap();
+        assert!(b.len()<=MAX_PACKET);assert!(h.open(&b).is_some());assert!(h.open(&a).is_some());assert!(h.open(&a).is_none());
+        assert!(h.incoming_ip(&Datagram{from:ip,payload:packet.clone()}));
+        assert!(!h.incoming_ip(&Datagram{from:ip+1,payload:packet}));
     }
     #[test]
     fn invitation_limits(){
