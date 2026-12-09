@@ -121,14 +121,43 @@ jobs:
           Copy-Item target/release/black-pearl.exe, Start.cmd, README.md dist/
           Invoke-WebRequest 'https://raw.githubusercontent.com/EasyTier/EasyTier/v2.6.4/LICENSE' -OutFile dist/engine/UPSTREAM-LICENSE.txt
           Compress-Archive -Path dist/* -DestinationPath Black-Pearl-Windows-x64.zip
+      - name: Probe actual Windows TUN adapter
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dir = (Resolve-Path dist/engine).Path
+          $exe = Join-Path $dir 'easytier-core.exe'
+          $env:ET_NETWORK_NAME = 'bp-tun-ci-' + [guid]::NewGuid().ToString('N')
+          $env:ET_NETWORK_SECRET = [guid]::NewGuid().ToString('N')
+          $proc = $null
+          try {
+            $proc = Start-Process $exe -WorkingDirectory $dir -ArgumentList @('--ipv4','10.77.77.7/24','--bind-device','false','--hostname','ci-tun','--instance-name','bp-tun-check','--listeners','tcp://0.0.0.0:0','udp://0.0.0.0:0','--rpc-portal','127.0.0.1:15994','--console-log-level','warn') -PassThru -RedirectStandardOutput tun-test.out -RedirectStandardError tun-test.err
+            $ok = $false
+            for ($i=0; $i -lt 25; $i++) {
+              Start-Sleep -Seconds 1
+              if ($proc.HasExited) { throw "TUN core exited: $($proc.ExitCode)" }
+              foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                foreach ($addr in $nic.GetIPProperties().UnicastAddresses) {
+                  if ($addr.Address.ToString() -eq '10.77.77.7') { $ok = $true }
+                }
+              }
+              if ($ok) { break }
+            }
+            if (!$ok) { throw 'Virtual IPv4 not installed on Windows interface' }
+            Write-Host 'Real Windows virtual adapter IPv4 found'
+          } finally {
+            if ($proc -and !$proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            Get-Content tun-test.err,tun-test.out -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'secret|network_identity|config' } | Select-Object -Last 40
+            Remove-Item Env:ET_NETWORK_SECRET -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Black-Pearl-Windows-x64
           path: Black-Pearl-Windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.2-alpha.${{ github.run_number }}
-          name: Black Pearl 0.5.2 alpha.${{ github.run_number }}
+          tag_name: v0.5.3-alpha.${{ github.run_number }}
+          name: Black Pearl 0.5.3 alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Windows-x64.zip
           fail_on_unmatched_files: true
@@ -149,7 +178,7 @@ jobs:
         if: success() && hashFiles('Black-Pearl-Setup.exe') != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.5.2-alpha.${{ github.run_number }}
+          tag_name: v0.5.3-alpha.${{ github.run_number }}
           prerelease: true
           files: Black-Pearl-Setup.exe
           fail_on_unmatched_files: true

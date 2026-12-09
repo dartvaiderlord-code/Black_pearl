@@ -1,7 +1,7 @@
 [Setup]
 AppId=BlackPearl.MeshVPN
 AppName=Black Pearl
-AppVersion=0.5.2
+AppVersion=0.5.3
 DefaultDirName={autopf}\Black Pearl
 DefaultGroupName=Black Pearl
 OutputDir=.

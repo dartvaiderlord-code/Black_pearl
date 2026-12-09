@@ -155,16 +155,19 @@ impl Mode {
 fn restart_delay(n:u8)->Duration{Duration::from_secs(match n{0=>2,1=>5,_=>10})}
 mod speed;
 mod profiles;
+mod core_log;
+const DIRECT_PORT:u16=11077;
 struct App {
     settings:profiles::Settings, profile_name:String, selected:Option<usize>, storage_error:Option<String>, storage_status:String, page:u8,
     room: String, secret: String, input: String, nick: String, bootstrap: String, owner:bool,
+    core_log:core_log::CoreLog, last_core_error:String, direct_port:Option<u16>,
     mode:Mode, autorecover:bool, retry_at:Option<Instant>, retries:u8, speed_rx:Option<mpsc::Receiver<String>>, speed_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, speed_result:String, preview:Option<String>, preview_frame:u8, probe_ip:String, probe_port:String, probe_result:String, probe_rx:Option<mpsc::Receiver<String>>, started:Option<Instant>, last_good:Option<Instant>,
     public: bool, broadcast: bool, child: Option<Child>, rx: Option<mpsc::Receiver<Snapshot>>,
     last: Instant, ip: Option<String>, peers: Vec<Peer>, status: String, online: bool, show_key: bool,
 }
 impl Default for App {
     fn default() -> Self {
-        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,owner:false,room: String::new(),secret:String::new(),input:String::new(),
+        Self {settings:profiles::Settings::default(),profile_name:String::new(),selected:None,storage_error:None,storage_status:String::new(),page:0,owner:false,core_log:core_log::CoreLog::default(),last_core_error:String::new(),direct_port:None,room: String::new(),secret:String::new(),input:String::new(),
             nick:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"Player".into()),
             mode:Mode::Latency,autorecover:true,retry_at:None,retries:0,speed_rx:None,speed_cancel:None,speed_result:String::new(),preview:None,preview_frame:0,probe_ip:String::new(),probe_port:String::new(),probe_result:String::new(),probe_rx:None,started:None,last_good:None,
             bootstrap:String::new(),public:true,broadcast:false,child:None,rx:None,last:Instant::now(),
@@ -259,7 +262,7 @@ impl App {
     fn stop(&mut self) {
         self.retry_at=None;self.cancel_speed();
         if let Some(mut c)=self.child.take() {let _=c.kill();let _=c.wait();}
-        self.rx=None; self.ip=None; self.peers.clear();self.online=false;self.started=None;self.last_good=None;self.probe_rx=None;self.probe_ip.clear();self.probe_result.clear();
+        self.direct_port=None;self.rx=None; self.ip=None; self.peers.clear();self.online=false;self.started=None;self.last_good=None;self.probe_rx=None;self.probe_ip.clear();self.probe_result.clear();
     }
     fn cancel_speed(&mut self){
         if let Some(c)=self.speed_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
@@ -283,6 +286,9 @@ impl App {
         if !valid_room(&self.room) || !valid_secret(&self.secret) || self.nick.trim().is_empty() {
             self.status="Введите имя устройства и создайте или импортируйте сеть".into();return;
         }
+        if !core_log::is_elevated(){
+            self.status="Для виртуального адаптера нужны права администратора. Закройте приложение и запустите Start.cmd.".into();return;
+        }
         let peer=if self.public {PUBLIC} else {self.bootstrap.trim()};
         if !peer.is_empty() && !(peer.starts_with("udp://") || peer.starts_with("tcp://")) {
             self.status="Адрес узла должен начинаться с udp:// или tcp://".into();return;
@@ -294,9 +300,11 @@ impl App {
         }
         let mut c=Command::new(&bin);
         hidden(&mut c);
-        c.current_dir(bin.parent().unwrap()).args(address_args(self.owner,&self.room)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--console-log-level","error"])
+        let port=if self.owner && TcpListener::bind(("0.0.0.0",DIRECT_PORT)).is_ok(){DIRECT_PORT}else{0};
+        let tcp=format!("tcp://0.0.0.0:{port}");
+        c.current_dir(bin.parent().unwrap()).args(address_args(self.owner,&self.room)).args(["--hostname",self.nick.trim(),"--rpc-portal",RPC,"--instance-name","black-pearl","--default-protocol","udp","--bind-device","false","--console-log-level","warn","--listeners",&tcp,"udp://0.0.0.0:0"])
             .env("ET_NETWORK_NAME",&self.room).env("ET_NETWORK_SECRET",&self.secret)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if !peer.is_empty(){c.args(["--peers",peer]);}
         match self.mode {
             Mode::Latency=>{c.arg("--latency-first");}
@@ -305,7 +313,12 @@ impl App {
         }
         if self.broadcast && cfg!(windows){c.arg("--enable-udp-broadcast-relay");}
         match c.spawn() {
-            Ok(child)=>{self.child=Some(child);self.started=Some(Instant::now());self.status="Запуск виртуальной сети…".into();self.last=Instant::now()-Duration::from_secs(10);}
+            Ok(mut child)=>{
+                self.core_log=core_log::CoreLog::capture(&mut child,self.secret.clone());
+                if self.retries==0{self.last_core_error.clear();}
+                self.direct_port=if port==0{None}else{Some(port)};
+                self.child=Some(child);self.started=Some(Instant::now());self.status="Запуск виртуальной сети…".into();self.last=Instant::now()-Duration::from_secs(10);
+            }
             Err(e)=>self.status=format!("Ошибка запуска: {e}"),
         }
     }
@@ -340,7 +353,7 @@ impl App {
         }
         if let Some(c)=self.child.as_mut() {
             match c.try_wait() {
-                Ok(Some(s))=>{self.stop();if self.autorecover && self.retries<3 {let delay=restart_delay(self.retries);self.retries+=1;self.retry_at=Some(Instant::now()+delay);self.status=format!("Ядро завершилось ({s}) · повтор {}/3 через {} с",self.retries,delay.as_secs());}else{self.status=format!("Ядро завершилось ({s}). Проверьте права и настройки.");}return;}
+                Ok(Some(s))=>{self.last_core_error=format!("Код завершения: {s}\n{}",self.core_log.tail());self.stop();if self.autorecover && self.retries<3 {let delay=restart_delay(self.retries);self.retries+=1;self.retry_at=Some(Instant::now()+delay);self.status=format!("Ядро завершилось ({s}) · повтор {}/3 через {} с",self.retries,delay.as_secs());}else{self.status=format!("Ядро завершилось ({s}). Откройте Диагностику и скопируйте ошибку.");}return;}
                 Err(e)=>{self.stop();self.status=format!("Ошибка ядра: {e}");return;}
                 _=>{}
             }
@@ -401,7 +414,7 @@ impl eframe::App for App {
             ui.add_space(12.);
             ui.horizontal(|ui|{
                 ui.label(RichText::new("●").size(30.).color(Color32::from_rgb(137,216,198)));
-                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.2 alpha").weak().size(11.));});
+                ui.vertical(|ui|{ui.heading("Чёрная жемчужина");ui.label(RichText::new("PRIVATE MESH  /  0.5.3 alpha").weak().size(11.));});
             });
             if self.preview.is_some(){ui.label(RichText::new("ДЕМОНСТРАЦИЯ · тестовые данные").color(Color32::YELLOW));}
             ui.add_space(16.);
@@ -420,6 +433,7 @@ impl eframe::App for App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new(room_title(&self.room)).weak());});
                     });
                     ui.label(&self.status);
+                    if !self.last_core_error.is_empty() && ui.small_button("Ошибка ядра · открыть диагностику").clicked(){self.page=2;}
                     ui.add_space(8.);
                     ui.horizontal(|ui|{
                         ui.label("Ваш IPv4");
@@ -433,6 +447,18 @@ impl eframe::App for App {
                             if ui.button("Переподключиться").clicked(){self.stop();self.retries=0;self.start();}
                         });
                         if let Some(t)=self.last_good {ui.label(RichText::new(format!("Последний ответ ядра: {} с назад",t.elapsed().as_secs())).weak());}
+                    if self.online && self.owner {
+                        if let Some(port)=self.direct_port {
+                            if let Some(addr)=core_log::local_ipv4(){
+                                let endpoint=format!("tcp://{addr}:{port}");
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.label(RichText::new(format!("Начальный узел в LAN: {endpoint}")).small());
+                                    if ui.small_button("Копировать узел").clicked(){ctx.copy_text(endpoint);}
+                                });
+                                ui.label(RichText::new("Укажите этот адрес в настройках другого устройства. Проверьте разрешение входящего TCP в брандмауэре для ядра (частная сеть).").small().weak());
+                            }else{ui.label(format!("TCP-порт начального узла: {port} (адрес ПК можно посмотреть через ipconfig)"));}
+                        }else{ui.label("Порт 11077 занят: ядро использует динамический порт.");}
+                    }
                     }
                     else if button(ui,"Подключиться").clicked(){self.retries=0;self.start();}
                 });
@@ -499,6 +525,16 @@ impl eframe::App for App {
                 if self.page==2 {
                 card(ui,|ui|{
                     ui.heading("Диагностика подключения");
+                    let log=self.core_log.tail();
+                    if !self.last_core_error.is_empty() || !log.is_empty(){
+                        ui.label("Журнал ядра (последние сообщения)");
+                        let report=format!("{}\n{}",self.last_core_error,log);
+                        if ui.button("Копировать диагностику").clicked(){ctx.copy_text(report.clone());}
+                        egui::ScrollArea::vertical().id_salt("core-log").max_height(190.).show(ui,|ui|{
+                            ui.label(RichText::new(report).monospace().small());
+                        });
+                        ui.separator();
+                    }
                     ui.label("Выберите участника");
                     egui::ComboBox::from_id_salt("diagnostic_peer").selected_text(if self.probe_ip.is_empty(){"—"}else{self.probe_ip.as_str()}).show_ui(ui,|ui|{
                         for p in &self.peers{if Some(p.ip.as_str())!=self.ip.as_deref(){ui.selectable_value(&mut self.probe_ip,p.ip.clone(),format!("{} · {}",p.name,p.ip));}}

@@ -18,6 +18,7 @@ public final class PearlVpnService extends VpnService {
     private String currentIp="";
     private int currentPrefix=-1,mtu=1360;
     private boolean core=false,stopping=false;
+    private boolean hostRole=false;
     private long started;
     private final AtomicBoolean cancelled=new AtomicBoolean();
     @Override public void onCreate(){
@@ -36,7 +37,7 @@ public final class PearlVpnService extends VpnService {
         if(!START.equals(intent.getAction())||busy||active||cancelled.get())return START_NOT_STICKY;
         try{startForeground(1,notification("Подключение…"));}catch(RuntimeException e){status="Не удалось запустить VPN-службу";stopSelf();return START_NOT_STICKY;}
         busy=true;status="Запуск сетевого ядра…";String code=intent.getStringExtra("code"),nick=intent.getStringExtra("nick"),peer=intent.getStringExtra("peer");
-        int mode=intent.getIntExtra("mode",1);boolean owner=intent.getBooleanExtra("owner",false);mtu=mode==2?1280:1360;
+        int mode=intent.getIntExtra("mode",1);boolean owner=intent.getBooleanExtra("owner",false);hostRole=owner;mtu=mode==2?1280:1360;
         worker.post(()->{
             try{
                 if(cancelled.get())return;
@@ -51,7 +52,7 @@ public final class PearlVpnService extends VpnService {
         if(stopping||cancelled.get()||!core)return;
         try{
             JSONObject snap=new JSONObject(NativeBridge.snapshot());
-            if(snap.optBoolean("failed"))throw new IllegalStateException("Core error");
+            if(snap.optBoolean("failed")){shutdown("Rust-ядро сообщило об ошибке. Проверьте настройки узла и перезапустите VPN.");return;}
             String next=snap.optString("ip","");
             int prefix=snap.optInt("prefix",0);
             if(snap.optBoolean("running")&&next.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")&&!next.equals("0.0.0.0")&&prefix>=8&&prefix<=30){
@@ -67,9 +68,9 @@ public final class PearlVpnService extends VpnService {
                 JSONArray list=snap.optJSONArray("peers");peers=list==null?"[]":list.toString();ip=next;
                 if(!active){connectedAt=SystemClock.elapsedRealtime();getSystemService(NotificationManager.class).notify(1,notification("В сети · "+next));}
                 active=true;busy=false;status=list!=null&&list.length()>0?"Виртуальная сеть активна":"В сети · ожидаем участников";
-            }else if(SystemClock.elapsedRealtime()-started>45000){shutdown("Не удалось получить виртуальный IP. Проверьте узел и приглашение.");return;}
+            }else if(SystemClock.elapsedRealtime()-started>120000){shutdown(hostRole?"Создатель не получил статический IPv4. Проверьте запуск ядра.":"Не найден маршрут к сети. Проверьте, что хост запущен, или задайте его физический IP:11077 как собственный начальный узел.");return;}
             else if(tun!=null){shutdown("Сетевое ядро потеряло адрес");return;}
-            else{status="Запуск интерфейса / ожидание виртуального IPv4…";}
+            else{status=hostRole?"Запуск интерфейса создателя…":"Ожидание маршрута к сети и DHCP…";}
             worker.postDelayed(this,3000);
         }catch(Exception|LinkageError e){shutdown("Ошибка VPN: проверьте разрешение и настройки сети");}
     }};

@@ -50,7 +50,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);root=new LinearLayout(this);root.setOrientation(1);root.setPadding(dp(16),dp(18),dp(16),dp(24));scroll.addView(root);setContentView(scroll);
         root.setFocusableInTouchMode(true);root.requestFocus();
-        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.5.2 ANDROID ALPHA",12,ACCENT),2);
+        TextView heading=text("Чёрная жемчужина",26,TEXT);heading.setTypeface(null,Typeface.BOLD);add(root,heading,0);add(root,text("PRIVATE MESH  /  0.5.3 ANDROID ALPHA",12,ACCENT),2);
         LinearLayout connection=card("");status=text("Не подключено",18,ACCENT);add(connection,status,0);room=text("Сеть не выбрана",13,MUTED);add(connection,room,8);add(connection,text("Ваш виртуальный IPv4",13,MUTED),12);
         ip=text("—",28,TEXT);ip.setTypeface(Typeface.MONOSPACE);ip.setTextIsSelectable(true);add(connection,ip,3);
         connect=button(connection,"Подключиться",true,this::toggle);
@@ -64,7 +64,8 @@ public final class MainActivity extends Activity {
         LinearLayout prefs=card("Настройки сети");add(prefs,text("Производительность",14,MUTED),8);
         mode=new Spinner(this);ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Максимальная скорость","Минимальная задержка","Стабильный"});mode.setAdapter(adapter);mode.setSelection(1);add(prefs,mode,4);
         custom=new CheckBox(this);custom.setText("Собственный начальный узел");custom.setTextColor(TEXT);add(prefs,custom,8);
-        bootstrap=edit(prefs,"tcp://host:port","",false);bootstrap.setVisibility(View.GONE);custom.setOnCheckedChangeListener((b,on)->bootstrap.setVisibility(on?View.VISIBLE:View.GONE));
+        bootstrap=edit(prefs,"tcp://192.168.1.10:11077","",false);bootstrap.setVisibility(View.GONE);custom.setOnCheckedChangeListener((b,on)->bootstrap.setVisibility(on?View.VISIBLE:View.GONE));
+        add(prefs,text("Если компьютер в той же сети, скопируйте его начальный узел из Black Pearl и вставьте сюда. Используйте физический IP компьютера, не виртуальный.",13,MUTED),8);
         add(prefs,text("Обычный интернет не перенаправляется. VPN работает в фоне, пока включена служба. Приглашения этой версии не сохраняются после завершения приложения.",13,MUTED),12);
         refresh();
     }
